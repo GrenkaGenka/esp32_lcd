@@ -11,6 +11,8 @@
   python -m espdisp --port COM9 --pick --mode crop
   python -m espdisp --port COM9 --source test --enc raw
   python -m espdisp --host espdisp.local --monitor 2 --rotate 0      (Wi-Fi, портрет)
+  python -m espdisp --find                                           (платы в сети)
+  python -m espdisp --host auto                                      (Wi-Fi, первая найденная плата)
 Замер задержки «экран -> дисплей»: python -m espdisp.latency --port COM9 | --host espdisp.local
 """
 
@@ -37,8 +39,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     tgt = ap.add_mutually_exclusive_group()
     tgt.add_argument("--port", help="USB: COM-порт (Windows) или /dev/tty...")
-    tgt.add_argument("--host", help="Wi-Fi: espdisp.local или IP")
+    tgt.add_argument("--host", help="Wi-Fi: espdisp.local, IP или auto — найти плату в сети")
     ap.add_argument("--list", action="store_true", help="показать мониторы и окна и выйти")
+    ap.add_argument("--find", action="store_true", help="найти платы в локальной сети и выйти")
     ap.add_argument("--source", default="dxcam" if sys.platform == "win32" else "mss",
                     choices=["test", "test-heavy", "mss", "dxcam"])
     ap.add_argument("--monitor", type=int, help="номер монитора с 1 (см. --list), по умолчанию главный")
@@ -63,6 +66,15 @@ def main():
     set_dpi_aware()  # до любого захвата и окон: всё в физических пикселях
     if args.list:
         print_list()
+        return
+    if args.find:
+        from .link import discover
+
+        devs = discover()
+        for ip, c in devs:
+            print(f"  {ip:<15} {c.firmware}, {c.profile} {c.width}x{c.height}   →  --host {ip}")
+        if not devs:
+            print("  плат не найдено (та же сеть? Wi-Fi задан? — python -m espdisp.wifi --port COMx)")
         return
     if not (args.port or args.host):
         ap.error("нужен --port или --host")

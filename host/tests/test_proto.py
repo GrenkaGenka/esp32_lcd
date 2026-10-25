@@ -125,5 +125,36 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(len(body), 16)
 
 
+class WifiProtoTest(unittest.TestCase):
+    def test_set_payload(self):
+        p = proto.wifi_set_payload("Дом-5G", "secret123")
+        self.assertEqual(len(p), 99)
+        self.assertEqual(p[0], 0)
+        self.assertEqual(p[1:34].split(b"\0")[0].decode(), "Дом-5G")
+        self.assertEqual(p[34:].split(b"\0")[0], b"secret123")
+        self.assertEqual(proto.wifi_set_payload("", forget=True)[0], proto.WIFI_FORGET)
+
+    def test_set_payload_limits(self):
+        with self.assertRaises(ValueError):
+            proto.wifi_set_payload("", "password1")  # пустое имя
+        with self.assertRaises(ValueError):
+            proto.wifi_set_payload("x" * 33, "password1")
+        with self.assertRaises(ValueError):
+            proto.wifi_set_payload("net", "short")  # WPA: от 8 символов
+        self.assertEqual(len(proto.wifi_set_payload("net", "")), 99)  # открытая сеть
+
+    def test_status_parse(self):
+        raw = proto.WIFI_STATUS_FMT.pack(proto.WIFI_CONNECTED, 2, -51, 6, bytes([192, 168, 1, 77]), 0, b"Home")
+        st = proto.parse_wifi_status(proto.parse(proto.build_raw(proto.WIFI_STATUS, raw)))
+        self.assertEqual((st.state, st.source, st.rssi, st.channel, st.ip, st.ssid),
+                         (proto.WIFI_CONNECTED, 2, -51, 6, "192.168.1.77", "Home"))
+        self.assertIn("192.168.1.77", st.describe())
+
+    def test_scan_parse(self):
+        raw = proto.WIFI_SCAN_FMT.pack(2, 3, proto.SCAN_LAST, -70, 11, 1, "Сеть".encode())
+        r = proto.parse_scan_result(proto.parse(proto.build_raw(proto.WIFI_SCAN_RESULT, raw)))
+        self.assertEqual((r.index, r.count, r.rssi, r.channel, r.secure, r.ssid), (2, 3, -70, 11, True, "Сеть"))
+
+
 if __name__ == "__main__":
     unittest.main()

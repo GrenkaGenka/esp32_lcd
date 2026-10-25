@@ -26,6 +26,12 @@ enum EspdType : uint8_t {
   ESPD_CONFIG = 6,  // ПК -> ESP: EspdConfig, в ответ CAPS
   ESPD_PING = 7,    // ПК -> ESP: payload возвращается в PONG
   ESPD_PONG = 8,
+  // Настройка Wi-Fi — принимается только по USB (по сети перенастроить плату нельзя)
+  ESPD_WIFI_SET = 9,      // ПК -> ESP: EspdWifiSet (сохранить в NVS и подключиться / забыть), в ответ WIFI_STATUS
+  ESPD_WIFI_STATUS = 10,  // ESP -> ПК: EspdWifiStatus (пароль не передаётся никогда)
+  ESPD_WIFI_GET = 11,     // ПК -> ESP: запрос WIFI_STATUS
+  ESPD_WIFI_SCAN = 12,    // ПК -> ESP: поиск сетей; в ответ серия WIFI_SCAN_RESULT, последний — с флагом LAST
+  ESPD_WIFI_SCAN_RESULT = 13,
 };
 
 enum EspdEnc : uint8_t {
@@ -87,9 +93,55 @@ struct EspdConfig {
   uint8_t rotation;  // 0..3
   uint8_t reserved[3];
 };
+
+enum EspdWifiFlags : uint8_t {
+  ESPD_WIFI_FORGET = 1,  // WIFI_SET: стереть сеть из NVS (вернуться к include/secrets.h, если он есть)
+};
+
+struct EspdWifiSet {
+  uint8_t flags;     // EspdWifiFlags
+  char ssid[33];     // до 32 символов + 0
+  char password[65]; // до 64 символов + 0 (пусто — открытая сеть)
+};
+
+enum EspdWifiState : uint8_t {
+  ESPD_WIFI_OFF = 0,         // сеть не задана (ни в NVS, ни в secrets.h)
+  ESPD_WIFI_CONNECTING = 1,
+  ESPD_WIFI_CONNECTED = 2,
+  ESPD_WIFI_NO_AP = 3,       // сеть с таким именем не найдена
+  ESPD_WIFI_AUTH_FAIL = 4,   // неверный пароль
+  ESPD_WIFI_DISCONNECTED = 5,// была связь, пропала — переподключаемся
+};
+
+enum EspdWifiSource : uint8_t { ESPD_WIFI_SRC_NONE = 0, ESPD_WIFI_SRC_SECRETS = 1, ESPD_WIFI_SRC_NVS = 2 };
+
+struct EspdWifiStatus {
+  uint8_t state;   // EspdWifiState
+  uint8_t source;  // EspdWifiSource — откуда взята сеть
+  int8_t rssi;     // дБм, 0 — нет связи
+  uint8_t channel;
+  uint32_t ip;     // IPv4 в порядке байт сети (a.b.c.d = байты 0..3), 0 — нет
+  uint8_t reason;  // последний код отключения ESP-IDF (wifi_err_reason_t, младший байт)
+  uint8_t reserved[3];
+  char ssid[33];
+};
+
+enum EspdScanFlags : uint8_t { ESPD_SCAN_LAST = 1, ESPD_SCAN_EMPTY = 2 };
+
+struct EspdWifiScanResult {
+  uint8_t index, count;  // номер и общее число найденных сетей
+  uint8_t flags;         // EspdScanFlags
+  int8_t rssi;
+  uint8_t channel;
+  uint8_t secure;        // 0 — открытая сеть
+  char ssid[33];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(EspdHdr) == 16, "EspdHdr must be 16 bytes");
+static_assert(sizeof(EspdWifiSet) == 99, "EspdWifiSet must be 99 bytes");
+static_assert(sizeof(EspdWifiStatus) == 45, "EspdWifiStatus must be 45 bytes");
+static_assert(sizeof(EspdWifiScanResult) == 39, "EspdWifiScanResult must be 39 bytes");
 
 static constexpr uint32_t ESPD_CRC_SIZE = 4;
 // Максимальный payload: полный кадр GRAM ST7735 132×162 RGB565

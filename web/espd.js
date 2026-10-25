@@ -2,6 +2,13 @@
 // Пакет = заголовок 16 Б + payload + CRC32 (zlib, LE, по заголовку и payload); на serial — COBS + 0x00.
 
 export const HELLO = 1, CAPS = 2, FRAME = 3, ACK = 4, STATS = 5, CONFIG = 6, PING = 7, PONG = 8;
+// Настройка Wi-Fi платы — только по USB
+export const WIFI_SET = 9, WIFI_STATUS = 10, WIFI_GET = 11, WIFI_SCAN = 12, WIFI_SCAN_RESULT = 13;
+export const WIFI_FORGET = 1, SCAN_LAST = 1, SCAN_EMPTY = 2;
+export const WIFI_OFF = 0, WIFI_CONNECTING = 1, WIFI_CONNECTED = 2, WIFI_NO_AP = 3, WIFI_AUTH_FAIL = 4, WIFI_DISCONNECTED = 5;
+export const WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
+  "связь потеряна, переподключение"];
+export const WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "задана по USB"];
 export const ENC_RAW565 = 0, ENC_JPEG = 1;
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
 const HDR_SIZE = 16;
@@ -50,12 +57,14 @@ export function cobsDecode(enc) {
 }
 
 /** Пакет без обрамления: hdr + payload + crc. */
-export function buildRaw(type, payload = new Uint8Array(0), { frameId = 0, x = 0, y = 0, w = 0, h = 0, enc = 0, flags = 0 } = {}) {
+export const UDP_PORT = 5005, UDP_FRAG = 1400;  // payload фрагмента FRAME по UDP (все, кроме последнего)
+
+export function buildRaw(type, payload = new Uint8Array(0), { frameId = 0, x = 0, y = 0, w = 0, h = 0, enc = 0, flags = 0, fragIdx = 0, fragCnt = 1 } = {}) {
   const buf = new Uint8Array(HDR_SIZE + payload.length + 4);
   const dv = new DataView(buf.buffer);
   buf[0] = 0x45; buf[1] = 0x44; buf[2] = 1; buf[3] = type;  // 'E' 'D', версия
   dv.setUint16(4, frameId & 0xffff, true);
-  buf[6] = 0; buf[7] = 1;  // frag_idx, frag_cnt — на serial кадр целиком
+  buf[6] = fragIdx; buf[7] = fragCnt;  // фрагменты — только по UDP; на serial кадр целиком (0/1)
   buf[8] = x; buf[9] = y; buf[10] = w; buf[11] = h; buf[12] = enc; buf[13] = flags;
   dv.setUint16(14, payload.length, true);
   buf.set(payload, HDR_SIZE);
@@ -108,6 +117,39 @@ export function parseStats(p) {
   };
 }
 
+/** WIFI_SET: flags u8, ssid[33], password[65] = 99 Б (EspdWifiSet в include/proto.h). */
+export function wifiSetPayload(ssid, password = "", forget = false) {
+  const enc = new TextEncoder();
+  const sb = enc.encode(ssid), pb = enc.encode(password);
+  if (!forget && (sb.length < 1 || sb.length > 32)) throw new Error("имя сети: 1–32 байта");
+  if (pb.length > 64 || (pb.length > 0 && pb.length < 8)) throw new Error("пароль WPA: 8–64 символа (пустой — открытая сеть)");
+  const p = new Uint8Array(99);
+  p[0] = forget ? WIFI_FORGET : 0;
+  p.set(sb, 1);
+  p.set(pb, 34);
+  return p;
+}
+
+export function parseWifiStatus(p) {
+  const ip = p.subarray(4, 8);
+  return {
+    state: p[0], source: p[1], rssi: view(p).getInt8(2), channel: p[3],
+    ip: ip.some((b) => b) ? Array.from(ip).join(".") : "", reason: p[8], ssid: cstr(p.subarray(12, 45)),
+  };
+}
+
+export function describeWifi(w) {
+  let s = WIFI_STATE_NAMES[w.state] ?? `состояние ${w.state}`;
+  if (w.ssid) s += `, сеть «${w.ssid}» (${WIFI_SOURCE_NAMES[w.source] ?? w.source})`;
+  if (w.ip) s += `, IP ${w.ip}, ${w.rssi} дБм, канал ${w.channel}`;
+  if (w.reason && w.state !== WIFI_CONNECTED) s += `, код ${w.reason}`;
+  return s;
+}
+
+export function parseScanResult(p) {
+  return { index: p[0], count: p[1], flags: p[2], rssi: view(p).getInt8(3), channel: p[4], secure: !!p[5], ssid: cstr(p.subarray(6, 39)) };
+}
+
 /** Режет поток байт по 0x00 и отдаёт разобранные пакеты; мусор (логи) считается в bad. */
 export class StreamParser {
   constructor() { this.buf = new Uint8Array(0); this.bad = 0; }
@@ -126,29 +168,24 @@ export class StreamParser {
   }
 }
 
-/** Связь по Web Serial: HELLO/CAPS, ACK-окно, STATS. Пара к host/espdisp/link.py (SerialLink). */
-export class SerialLink {
-  constructor(port, log = console.log) {
-    this.port = port; this.log = log;
-    this.caps = null; this.stats = null;
+/** Общая часть связи: HELLO/CAPS, ACK-окно, STATS, Wi-Fi-команды. Пара к host/espdisp/link.py (BaseLink).
+ *  Подклассы: SerialLink (USB, Web Serial) и WsLink (Wi-Fi через мост start_web.py). */
+class BaseLink {
+  constructor(log = console.log) {
+    this.log = log;
+    this.caps = null; this.stats = null; this.wifi = null;
     this.inflight = new Map();  // frameId -> время отправки
     this.acks = [];             // {ack, lat (мс от отправки), at (время прихода)}
     this.alive = false;
     this.expireMs = 500;
   }
 
-  async connect(timeoutMs = 5000) {
-    await this.port.open({ baudRate: 115200, bufferSize: 65536 });
-    // DTR/RTS при открытии не трогаем: Chrome открывает порт с DTR=1, RTS=1, а сочетание DTR=0 + RTS=1
-    // на USB Serial/JTAG — сброс чипа. setSignals снимает сначала DTR, затем RTS → плата перезагружалась
-    // и пропадала с USB (проверено pyserial: uptime обнулялся). Прошивке состояние линий не важно.
-    this.writer = this.port.writable.getWriter();
-    this.alive = true;
-    this.readLoop = this._reader();
+  /** После открытия канала: HELLO до ответа CAPS. */
+  async _hello(timeoutMs) {
     const end = performance.now() + timeoutMs;
-    while (performance.now() < end) {
+    while (performance.now() < end && this.alive) {
       const got = this._waitCaps(500);
-      await this.send(build(HELLO));
+      await this.sendPacket(HELLO);
       if (await got) return this.caps;
     }
     await this.close();
@@ -164,25 +201,9 @@ export class SerialLink {
 
   async configRotation(rot) {
     const got = this._waitCaps(2000);
-    await this.send(build(CONFIG, new Uint8Array([rot, 0, 0, 0])));
+    await this.sendPacket(CONFIG, new Uint8Array([rot, 0, 0, 0]));
     await got;
     return this.caps;
-  }
-
-  async send(bytes) {
-    try {
-      await this.writer.write(bytes);  // ждёт, пока данные уйдут в порт — естественное обратное давление
-    } catch (e) {
-      this.alive = false;
-      throw e;
-    }
-  }
-
-  async sendFrame(frameId, payload, w, h, enc) {
-    const pkt = build(FRAME, payload, { frameId, w, h, enc });
-    this.inflight.set(frameId & 0xffff, performance.now());
-    await this.send(pkt);
-    return pkt.length;
   }
 
   /** Ждать, пока «в полёте» меньше window кадров. */
@@ -198,6 +219,102 @@ export class SerialLink {
   }
 
   takeAcks() { const a = this.acks; this.acks = []; return a; }
+
+  // ---- Wi-Fi платы (плата принимает эти команды только по USB) ----
+
+  _waitWifi(ms) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { this._wifiWaiter = null; reject(new Error("нет ответа WIFI_STATUS (прошивка старше 0.3?)")); }, ms);
+      this._wifiWaiter = (w) => { clearTimeout(t); this._wifiWaiter = null; resolve(w); };
+    });
+  }
+
+  async wifiStatus() {
+    const got = this._waitWifi(2000);
+    await this.sendPacket(WIFI_GET);
+    return got;
+  }
+
+  async wifiSet(ssid, password, forget = false) {
+    const payload = wifiSetPayload(ssid, password, forget);
+    const got = this._waitWifi(2000);
+    await this.sendPacket(WIFI_SET, payload);
+    return got;
+  }
+
+  async wifiScan(ms = 15000) {
+    const got = new Promise((resolve, reject) => {
+      const list = [];
+      const t = setTimeout(() => { this._scanSink = null; reject(new Error("поиск сетей не завершился")); }, ms);
+      this._scanSink = (r) => {
+        if (!(r.flags & SCAN_EMPTY)) list.push(r);
+        if (r.flags & SCAN_LAST) { clearTimeout(t); this._scanSink = null; resolve(list.sort((a, b) => b.rssi - a.rssi)); }
+      };
+    });
+    await this.sendPacket(WIFI_SCAN);
+    return got;
+  }
+
+  _handle(pkt) {
+    this.lastRx = performance.now();
+    if (pkt.type === CAPS) {
+      this.caps = parseCaps(pkt.payload);
+      if (this._capsWaiter) this._capsWaiter();
+    } else if (pkt.type === ACK) {
+      const ack = parseAck(pkt.payload);
+      const t = this.inflight.get(ack.frameId);
+      this.inflight.delete(ack.frameId);
+      const at = performance.now();
+      this.acks.push({ ack, lat: t ? at - t : null, at });
+      this._ackWake?.();
+    } else if (pkt.type === WIFI_STATUS) {
+      this.wifi = parseWifiStatus(pkt.payload);
+      this._wifiWaiter?.(this.wifi);
+    } else if (pkt.type === WIFI_SCAN_RESULT) {
+      this._scanSink?.(parseScanResult(pkt.payload));
+    } else if (pkt.type === STATS) {
+      this.stats = parseStats(pkt.payload);
+    }
+  }
+}
+
+/** USB: Web Serial, пакеты в COBS. Пара к host/espdisp/link.py (SerialLink). */
+export class SerialLink extends BaseLink {
+  constructor(port, log) {
+    super(log);
+    this.port = port;
+    this.kind = "usb";
+    this.name = "USB";
+  }
+
+  async connect(timeoutMs = 5000) {
+    await this.port.open({ baudRate: 115200, bufferSize: 65536 });
+    // DTR/RTS при открытии не трогаем: Chrome открывает порт с DTR=1, RTS=1, а сочетание DTR=0 + RTS=1
+    // на USB Serial/JTAG — сброс чипа. setSignals снимает сначала DTR, затем RTS → плата перезагружалась
+    // и пропадала с USB (проверено pyserial: uptime обнулялся). Прошивке состояние линий не важно.
+    this.writer = this.port.writable.getWriter();
+    this.alive = true;
+    this.readLoop = this._reader();
+    return this._hello(timeoutMs);
+  }
+
+  async send(bytes) {
+    try {
+      await this.writer.write(bytes);  // ждёт, пока данные уйдут в порт — естественное обратное давление
+    } catch (e) {
+      this.alive = false;
+      throw e;
+    }
+  }
+
+  sendPacket(type, payload, opts) { return this.send(build(type, payload, opts)); }
+
+  async sendFrame(frameId, payload, w, h, enc) {
+    const pkt = build(FRAME, payload, { frameId, w, h, enc });
+    this.inflight.set(frameId & 0xffff, performance.now());
+    await this.send(pkt);
+    return pkt.length;
+  }
 
   async _reader() {
     const parser = new StreamParser();
@@ -216,22 +333,6 @@ export class SerialLink {
     }
   }
 
-  _handle(pkt) {
-    if (pkt.type === CAPS) {
-      this.caps = parseCaps(pkt.payload);
-      if (this._capsWaiter) this._capsWaiter();
-    } else if (pkt.type === ACK) {
-      const ack = parseAck(pkt.payload);
-      const t = this.inflight.get(ack.frameId);
-      this.inflight.delete(ack.frameId);
-      const at = performance.now();
-      this.acks.push({ ack, lat: t ? at - t : null, at });
-      this._ackWake?.();
-    } else if (pkt.type === STATS) {
-      this.stats = parseStats(pkt.payload);
-    }
-  }
-
   async close() {
     this.alive = false;
     try { await this.reader?.cancel(); } catch {}
@@ -241,6 +342,80 @@ export class SerialLink {
     try { await this.port.setSignals({ requestToSend: false }); } catch {}
     try { await this.port.setSignals({ dataTerminalReady: false }); } catch {}
     try { await this.port.close(); } catch {}
+  }
+}
+
+/** Wi-Fi: WebSocket к мосту start_web.py, одно бинарное сообщение = одна UDP-датаграмма ESPD.
+ *  Пара к host/espdisp/link.py (UdpLink): кадр режется на фрагменты по UDP_FRAG, ACK ждём недолго. */
+export class WsLink extends BaseLink {
+  constructor(host, log) {
+    super(log);
+    this.host = host;
+    this.kind = "wifi";
+    this.name = host;
+    this.expireMs = 250;   // по Wi-Fi потерянный ACK ждать дольше незачем
+    this.silenceMs = 3000; // нет ни STATS, ни ACK — связь потеряна
+  }
+
+  connect(timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+      const url = `ws://${location.host}/ws?host=${encodeURIComponent(this.host)}`;
+      const ws = (this.ws = new WebSocket(url));
+      ws.binaryType = "arraybuffer";
+      let opened = false;
+      ws.onopen = () => { opened = true; this.alive = true; this.lastRx = performance.now(); };
+      ws.onmessage = (e) => {
+        if (typeof e.data === "string") {  // первое сообщение моста: адрес платы
+          try { this.ip = JSON.parse(e.data).ip; this.name = this.ip === this.host ? this.host : `${this.host} (${this.ip})`; } catch {}
+          this._hello(timeoutMs).then(resolve, reject);
+          return;
+        }
+        const pkt = parse(new Uint8Array(e.data));
+        if (pkt) this._handle(pkt);
+      };
+      ws.onclose = () => {
+        this.alive = false;
+        clearInterval(this.keepalive);
+        if (!opened) reject(new Error(`мост не подключился к «${this.host}» (start_web.py запущен? адрес из локальной сети?)`));
+      };
+      ws.onerror = () => {};
+      // Плата шлёт STATS только тому, от кого слышала пакет за 5 с: без потока — PING раз в секунду.
+      // Заодно сторож тишины: 3 с без пакетов от платы — связь потеряна (перезагрузка, ушла из сети).
+      this.keepalive = setInterval(() => {
+        if (!this.alive) return;
+        if (performance.now() - (this.lastRx || 0) > this.silenceMs) { this.log(`Wi-Fi: ${this.name} молчит — переподключение`); this.close(); return; }
+        if (performance.now() - (this.lastTx || 0) > 900) this.sendPacket(PING).catch(() => {});
+      }, 1000);
+    });
+  }
+
+  async sendRaw(bytes) {
+    if (!this.alive || this.ws.readyState !== WebSocket.OPEN) { this.alive = false; throw new Error("нет связи по Wi-Fi"); }
+    this.ws.send(bytes);
+    this.lastTx = performance.now();
+    // Обратное давление: не копить в WebSocket больше ~3 кадров (мост отдаёт в UDP мгновенно)
+    while (this.ws.bufferedAmount > 64 * 1024 && this.alive) await new Promise((r) => setTimeout(r, 2));
+  }
+
+  sendPacket(type, payload, opts) { return this.sendRaw(buildRaw(type, payload, opts)); }
+
+  async sendFrame(frameId, payload, w, h, enc) {
+    const cnt = Math.max(1, Math.ceil(payload.length / UDP_FRAG));
+    if (cnt > 255) throw new Error("кадр слишком велик для UDP");
+    this.inflight.set(frameId & 0xffff, performance.now());
+    let n = 0;
+    for (let i = 0; i < cnt; i++) {
+      const pkt = buildRaw(FRAME, payload.subarray(i * UDP_FRAG, (i + 1) * UDP_FRAG), { frameId, w, h, enc, fragIdx: i, fragCnt: cnt });
+      await this.sendRaw(pkt);
+      n += pkt.length;
+    }
+    return n;
+  }
+
+  async close() {
+    this.alive = false;
+    clearInterval(this.keepalive);
+    try { this.ws?.close(); } catch {}
   }
 }
 

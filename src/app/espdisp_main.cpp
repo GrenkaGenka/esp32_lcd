@@ -5,8 +5,9 @@
 // rx_task (prio 5):  USB -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
 // render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + ping-pong DMA -> ACK тем же маршрутом
+// wifi_task (2):     сеть из NVS (задаётся по USB: WIFI_SET) или include/secrets.h; поиск сетей; переподключение
 // Буферы: 4 приёмных (USB держит 1, сборка UDP 1, render 1, свежий кадр в очереди 1).
-// Wi-Fi включается, если есть include/secrets.h. Логи — UART0 (COM8).
+// Логи — UART0 (COM8). -DESPD_NO_WIFI — собрать без Wi-Fi.
 // ============================================================
 
 #include <Arduino.h>
@@ -19,12 +20,18 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
-#if __has_include("secrets.h") && !defined(ESPD_NO_WIFI)  // -DESPD_NO_WIFI — собрать без Wi-Fi
+#if !defined(ESPD_NO_WIFI)  // -DESPD_NO_WIFI — собрать без Wi-Fi
 #include <AsyncUDP.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <WiFi.h>
 
+#if __has_include("secrets.h")  // необязателен: сеть можно задать по USB (python -m espdisp.wifi)
 #include "secrets.h"
+#define HAVE_SECRETS 1
+#else
+#define HAVE_SECRETS 0
+#endif
 #define HAVE_WIFI 1
 #ifndef ESPD_WIFI_TX_POWER
 #define ESPD_WIFI_TX_POWER WIFI_POWER_11dBm
@@ -38,7 +45,7 @@
 #include "proto/cobs.h"
 #include "transport/usb_jtag_link.h"
 
-#define FW_NAME "espdisp 0.2"
+#define FW_NAME "espdisp 0.3"
 #define HOSTNAME "espdisp"
 
 static constexpr int NUM_BUFS = 4;
@@ -76,6 +83,20 @@ static AsyncUDP s_udp;
 static Route s_udpPeer = {ROUTE_UDP, 0, 0};
 static std::atomic<uint32_t> s_udpPeerSeenMs{0};
 static volatile bool s_netChanged = false;
+
+// Сеть: NVS (задана по USB) важнее secrets.h. Меняет только wifi_task; остальные читают.
+static char s_ssid[33], s_pass[65];
+static volatile uint8_t s_wifiSource = ESPD_WIFI_SRC_NONE;
+static volatile uint8_t s_wifiState = ESPD_WIFI_OFF;
+static volatile uint8_t s_wifiReason = 0;
+static volatile uint32_t s_selfDisconnectMs = 0;  // когда мы сами разорвали связь (см. onWiFiEvent)
+
+// Команды по USB -> wifi_task (WiFi API и NVS — вне приёма кадров: поиск сетей длится секунды)
+struct WifiCmd {
+  uint8_t type;  // ESPD_WIFI_SET / GET / SCAN
+  EspdWifiSet set;
+};
+static QueueHandle_t s_wifiQ;
 #endif
 
 // ---------- Отправка пакетов ПК ----------
@@ -187,6 +208,27 @@ static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *paylo
         s_pendingRotation = payload[0] & 3;
       }
       break;
+#if HAVE_WIFI
+    case ESPD_WIFI_SET:
+    case ESPD_WIFI_GET:
+    case ESPD_WIFI_SCAN: {
+      // Только по USB: перенастроить сеть платы из самой сети нельзя
+      if (r.kind != ROUTE_USB) break;
+      WifiCmd c = {};
+      c.type = h->type;
+      if (h->type == ESPD_WIFI_SET) {
+        if (h->len != sizeof(EspdWifiSet)) {
+          s_cnt.framingErr++;
+          break;
+        }
+        memcpy(&c.set, payload, sizeof(c.set));
+        c.set.ssid[32] = 0;
+        c.set.password[64] = 0;
+      }
+      xQueueSend(s_wifiQ, &c, 0);
+      break;
+    }
+#endif
     default:
       s_cnt.framingErr++;
       break;
@@ -362,36 +404,183 @@ static void onUdp(AsyncUDPPacket &pkt) {
   }
 }
 
-static void onWiFiEvent(WiFiEvent_t event) {
+// Коды отключения ESP-IDF (wifi_err_reason_t) -> что показать пользователю
+static uint8_t stateForReason(uint8_t reason) {
+  switch (reason) {
+    case 201:  // NO_AP_FOUND
+    case 210:  // NO_AP_FOUND_W_COMPATIBLE_SECURITY
+    case 211:  // NO_AP_FOUND_IN_AUTHMODE_THRESHOLD
+    case 212:  // NO_AP_FOUND_IN_RSSI_THRESHOLD
+      return ESPD_WIFI_NO_AP;
+    case 2:    // AUTH_EXPIRE
+    case 15:   // 4WAY_HANDSHAKE_TIMEOUT — почти всегда неверный пароль WPA2
+    case 202:  // AUTH_FAIL
+    case 204:  // HANDSHAKE_TIMEOUT
+      return ESPD_WIFI_AUTH_FAIL;
+    default:
+      return ESPD_WIFI_DISCONNECTED;
+  }
+}
+
+static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      s_wifiState = ESPD_WIFI_CONNECTED;
+      s_wifiReason = 0;
       Serial0.printf("[wifi] IP %s, RSSI %d, канал %d\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(),
                      (int)WiFi.channel());
       MDNS.end();
       if (MDNS.begin(HOSTNAME)) MDNS.addService("espdisp", "udp", ESPD_UDP_PORT);
       s_netChanged = true;
       break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      Serial0.println("[wifi] отключено, переподключение…");
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      uint8_t reason = info.wifi_sta_disconnected.reason;
+      uint8_t st = stateForReason(reason);
+      // Наш же WiFi.disconnect() перед новой попыткой даёт ASSOC_LEAVE (8) или 36 — не ошибка связи
+      if (st == ESPD_WIFI_DISCONNECTED && millis() - s_selfDisconnectMs < 1000) break;
+      // «Нет сети»/«неверный пароль» после потери связи (роутер перезагружается) — это просто обрыв
+      if (s_wifiState == ESPD_WIFI_CONNECTED || s_wifiState == ESPD_WIFI_DISCONNECTED) {
+        if (st != ESPD_WIFI_AUTH_FAIL) st = ESPD_WIFI_DISCONNECTED;
+      }
+      // Идёт попытка: разрыв прежней связи (смена сети) — не ошибка; показываем только «нет сети»/«пароль»
+      if (s_wifiState == ESPD_WIFI_CONNECTING && st == ESPD_WIFI_DISCONNECTED) st = ESPD_WIFI_CONNECTING;
+      if (s_wifiSource != ESPD_WIFI_SRC_NONE) s_wifiState = st;
+      if (reason != s_wifiReason) Serial0.printf("[wifi] отключено, причина %u\n", reason);
+      s_wifiReason = reason;
       s_netChanged = true;
       break;
+    }
     default:
       break;
   }
 }
 
-static void wifiStart() {
-  WiFi.onEvent(onWiFiEvent);
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setSleep(false);  // без power save: меньше задержка и потери
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+static void sendWifiStatus() {
+  EspdWifiStatus w = {};
+  w.state = s_wifiState;
+  w.source = s_wifiSource;
+  w.reason = s_wifiReason;
+  if (s_wifiState == ESPD_WIFI_CONNECTED) {
+    w.rssi = (int8_t)WiFi.RSSI();
+    w.channel = (uint8_t)WiFi.channel();
+    w.ip = (uint32_t)WiFi.localIP();
+  }
+  memcpy(w.ssid, s_ssid, sizeof(w.ssid));  // s_ssid[33] всегда с нулём в конце
+  sendPacket(USB_ROUTE, ESPD_WIFI_STATUS, 0, &w, sizeof(w));
+}
+
+// Сеть: NVS (задана по USB) -> include/secrets.h -> нет
+static void loadCredentials(Preferences &prefs) {
+  s_ssid[0] = s_pass[0] = 0;
+  s_wifiSource = ESPD_WIFI_SRC_NONE;
+  if (prefs.isKey("ssid") && prefs.getString("ssid", s_ssid, sizeof(s_ssid)) > 0 && s_ssid[0]) {
+    prefs.getString("pass", s_pass, sizeof(s_pass));
+    s_wifiSource = ESPD_WIFI_SRC_NVS;
+    return;
+  }
+#if HAVE_SECRETS
+  strncpy(s_ssid, WIFI_SSID, sizeof(s_ssid) - 1);
+  strncpy(s_pass, WIFI_PASSWORD, sizeof(s_pass) - 1);
+  s_wifiSource = ESPD_WIFI_SRC_SECRETS;
+#endif
+}
+
+static uint32_t s_lastAttemptMs;
+
+static void connectNow() {
+  s_selfDisconnectMs = millis();
+  WiFi.disconnect(false, false);  // прервать текущую попытку/связь, радио не выключать
+  s_lastAttemptMs = millis();
+  if (s_wifiSource == ESPD_WIFI_SRC_NONE) {
+    s_wifiState = ESPD_WIFI_OFF;
+    Serial0.println("[wifi] сеть не задана — задайте по USB: python -m espdisp.wifi --port COMx");
+    s_netChanged = true;
+    return;
+  }
+  s_wifiState = ESPD_WIFI_CONNECTING;
+  s_wifiReason = 0;
+  WiFi.begin(s_ssid, s_pass[0] ? s_pass : nullptr);
   // Пики тока передатчика на полной мощности (19.5 дБм) просаживают питание платы: встроенный
   // USB-хаб CH334 переподключается каждые 10–20 с (фаза 6). Сигнал −44 дБм — запас большой.
   WiFi.setTxPower(ESPD_WIFI_TX_POWER);
+  Serial0.printf("[wifi] подключение к '%s' (%s)\n", s_ssid, s_wifiSource == ESPD_WIFI_SRC_NVS ? "NVS" : "secrets.h");
+  s_netChanged = true;
+}
+
+static void doScan() {
+  // Пока плата безуспешно подключается, поиск занят попытками — остановить их на время поиска
+  bool resume = s_wifiState != ESPD_WIFI_CONNECTED && s_wifiSource != ESPD_WIFI_SRC_NONE;
+  if (resume) {
+    s_selfDisconnectMs = millis();
+    WiFi.disconnect(false, false);
+  }
+  int n = WiFi.scanNetworks(false, false);
+  Serial0.printf("[wifi] поиск сетей: %d\n", n);
+  if (n <= 0) {
+    EspdWifiScanResult r = {};
+    r.flags = ESPD_SCAN_LAST | ESPD_SCAN_EMPTY;
+    sendPacket(USB_ROUTE, ESPD_WIFI_SCAN_RESULT, 0, &r, sizeof(r));
+  } else {
+    int cnt = min(n, 30);
+    for (int i = 0; i < cnt; i++) {
+      EspdWifiScanResult r = {};
+      r.index = i;
+      r.count = cnt;
+      r.flags = i + 1 == cnt ? ESPD_SCAN_LAST : 0;
+      r.rssi = (int8_t)WiFi.RSSI(i);
+      r.channel = (uint8_t)WiFi.channel(i);
+      r.secure = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+      strncpy(r.ssid, WiFi.SSID(i).c_str(), sizeof(r.ssid) - 1);
+      sendPacket(USB_ROUTE, ESPD_WIFI_SCAN_RESULT, 0, &r, sizeof(r));
+    }
+  }
+  WiFi.scanDelete();
+  if (resume) connectNow();
+}
+
+static void wifiTask(void *) {
+  Preferences prefs;
+  prefs.begin("espdisp", false);
+  WiFi.persistent(false);  // сеть храним сами (NVS "espdisp"), не в конфиге Wi-Fi ESP-IDF
+  WiFi.onEvent(onWiFiEvent);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.setSleep(false);         // без power save: меньше задержка и потери
+  WiFi.setAutoReconnect(false); // переподключаемся сами (ниже): встроенное сдаётся после долгой пропажи AP
   if (s_udp.listen(ESPD_UDP_PORT)) s_udp.onPacket(onUdp);
-  Serial0.printf("[wifi] подключение к '%s', UDP :%u\n", WIFI_SSID, ESPD_UDP_PORT);
+  loadCredentials(prefs);
+  connectNow();
+
+  for (;;) {
+    WifiCmd c;
+    if (xQueueReceive(s_wifiQ, &c, pdMS_TO_TICKS(500)) == pdTRUE) {
+      if (c.type == ESPD_WIFI_SET) {
+        if (c.set.flags & ESPD_WIFI_FORGET) {
+          prefs.remove("ssid");
+          prefs.remove("pass");
+          Serial0.println("[wifi] сеть из NVS стёрта");
+        } else {
+          prefs.putString("ssid", c.set.ssid);
+          prefs.putString("pass", c.set.password);
+          Serial0.printf("[wifi] новая сеть '%s' сохранена в NVS\n", c.set.ssid);
+        }
+        loadCredentials(prefs);
+        connectNow();
+        sendWifiStatus();
+      } else if (c.type == ESPD_WIFI_SCAN) {
+        doScan();
+      } else {
+        sendWifiStatus();
+      }
+    }
+    // Переподключение: нет связи — новая попытка (роутер перезагрузился, ушли из зоны, неверный пароль).
+    // Идущей попытке даём 10 с (WPA3/медленный DHCP), после ошибки — повтор через 5 с.
+    uint32_t wait = s_wifiState == ESPD_WIFI_CONNECTING ? 10000 : 5000;
+    if (s_wifiSource != ESPD_WIFI_SRC_NONE && s_wifiState != ESPD_WIFI_CONNECTED &&
+        millis() - s_lastAttemptMs > wait) {
+      connectNow();
+    }
+  }
 }
 #endif
 
@@ -449,10 +638,13 @@ static void drawSplash() {
   tft.print("USB: COM / waiting");
 #if HAVE_WIFI
   tft.setCursor(4, 58);
-  if (WiFi.status() == WL_CONNECTED)
-    tft.printf("WiFi: %s", WiFi.localIP().toString().c_str());
-  else
-    tft.printf("WiFi: %.14s...", WIFI_SSID);
+  switch (s_wifiState) {
+    case ESPD_WIFI_CONNECTED: tft.printf("WiFi: %s", WiFi.localIP().toString().c_str()); break;
+    case ESPD_WIFI_OFF: tft.print("WiFi: not set (USB)"); break;
+    case ESPD_WIFI_NO_AP: tft.printf("WiFi: no %.12s", s_ssid); break;
+    case ESPD_WIFI_AUTH_FAIL: tft.print("WiFi: bad password"); break;
+    default: tft.printf("WiFi: %.14s...", s_ssid); break;
+  }
   tft.setCursor(4, 70);
   tft.print(HOSTNAME ".local:5005");
 #endif
@@ -542,7 +734,8 @@ void setup() {
   xTaskCreate(rxTask, "rx", 4096, nullptr, 5, nullptr);
   xTaskCreate(renderTask, "render", 6144, nullptr, 4, nullptr);
 #if HAVE_WIFI
-  wifiStart();
+  s_wifiQ = xQueueCreate(4, sizeof(WifiCmd));
+  xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
 #endif
   Serial0.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u, wifi=%d\n", FW_NAME, DISPLAY_PROFILE.name, s_W, s_H,
                  NUM_BUFS, (unsigned)ESPD_MAX_PACKET, (unsigned)ESP.getFreeHeap(), HAVE_WIFI);

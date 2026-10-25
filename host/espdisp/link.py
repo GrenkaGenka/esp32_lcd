@@ -5,6 +5,7 @@ SerialLink — USB Serial/JTAG (COBS-поток), UdpLink — Wi-Fi (датаг�
 """
 
 import socket
+import sys
 import threading
 import time
 
@@ -26,6 +27,10 @@ class BaseLink:
         self.bad = 0  # битых входящих пакетов
         self._lock = threading.Lock()
         self._caps_evt = threading.Event()
+        self.wifi = None  # последний WifiStatus
+        self._wifi_evt = threading.Event()
+        self._scan = []
+        self._scan_evt = threading.Event()
         self._alive = False
         self._thread = None
 
@@ -53,6 +58,40 @@ class BaseLink:
         self._caps_evt.wait(timeout)
         return self.caps
 
+    # ---- Wi-Fi платы (только по USB) ----
+
+    def wifi_status(self, timeout=2.0):
+        self._wifi_evt.clear()
+        self.send_packet(proto.WIFI_GET)
+        if not self._wifi_evt.wait(timeout):
+            raise TimeoutError("нет ответа WIFI_STATUS (прошивка старше 0.3?)")
+        return self.wifi
+
+    def wifi_set(self, ssid, password="", forget=False, timeout=2.0):
+        """Сохранить сеть в NVS платы и подключиться (forget — стереть). Возвращает статус сразу после команды."""
+        payload = proto.wifi_set_payload(ssid, password, forget)
+        self._wifi_evt.clear()
+        self.send_packet(proto.WIFI_SET, payload)
+        if not self._wifi_evt.wait(timeout):
+            raise TimeoutError("нет ответа на WIFI_SET")
+        return self.wifi
+
+    def wifi_scan(self, timeout=15.0):
+        self._scan, self._scan_evt = [], threading.Event()
+        self.send_packet(proto.WIFI_SCAN)
+        if not self._scan_evt.wait(timeout):
+            raise TimeoutError("поиск сетей не завершился")
+        return sorted(self._scan, key=lambda r: -r.rssi)
+
+    def _safe_handle(self, pkt):
+        # Пакет с верным CRC, но неожиданным содержимым (другая версия прошивки, мусор после перезагрузки)
+        # не должен ронять поток чтения — иначе связь «молча» умирает
+        try:
+            self._handle(pkt)
+        except Exception as e:
+            self.bad += 1
+            print(f"[link] пропущен пакет типа {pkt.type} ({len(pkt.payload)} Б): {e!r}", file=sys.stderr)
+
     def _handle(self, pkt):
         if pkt.type == proto.CAPS:
             self.caps = proto.parse_caps(pkt)
@@ -66,6 +105,15 @@ class BaseLink:
         elif pkt.type == proto.STATS:
             self.stats = proto.parse_stats(pkt)
             self.stats_t = time.perf_counter()
+        elif pkt.type == proto.WIFI_STATUS:
+            self.wifi = proto.parse_wifi_status(pkt)
+            self._wifi_evt.set()
+        elif pkt.type == proto.WIFI_SCAN_RESULT:
+            r = proto.parse_scan_result(pkt)
+            if not r.flags & proto.SCAN_EMPTY:
+                self._scan.append(r)
+            if r.flags & proto.SCAN_LAST:
+                self._scan_evt.set()
         elif pkt.type == proto.PONG:
             with self._lock:
                 self.pongs.append((pkt.payload, time.perf_counter()))
@@ -112,6 +160,11 @@ class SerialLink(BaseLink):
 
     def close(self):
         self._alive = False
+        # дать потоку чтения выйти из read() (таймаут 50 мс) до закрытия порта — иначе он падает
+        # на закрытом порту, и при выходе программы печатается обрывок «Exception in thread»
+        t = self._thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(0.5)
         try:
             if self.ser:
                 self.ser.close()
@@ -140,8 +193,9 @@ class SerialLink(BaseLink):
                 data = self.ser.read(self.ser.in_waiting or 1)
                 if data:
                     for pkt in self.parser.feed(data):
-                        self._handle(pkt)
-                    self.bad = self.parser.bad
+                        self._safe_handle(pkt)
+                    self.bad += self.parser.bad
+                    self.parser.bad = 0
         except (serial.SerialException, OSError, TypeError):
             pass
         self._alive = False
@@ -213,11 +267,66 @@ class UdpLink(BaseLink):
                 self.bad += 1
                 continue
             self._last_rx = time.perf_counter()
-            self._handle(pkt)
+            self._safe_handle(pkt)
         self._alive = False
 
 
+def _local_ipv4():
+    ips = set()
+    try:
+        ips.update(i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except OSError:
+        pass
+    try:  # интерфейс маршрута по умолчанию (UDP connect пакетов не шлёт)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def discover(timeout=1.2):
+    """Платы в локальной сети: широковещательный HELLO с каждого интерфейса, ответ — CAPS.
+    Возвращает [(ip, Caps)]. Пара к discover() в start_web.py."""
+    hello, socks = proto.build_raw(proto.HELLO), []
+    for ip in _local_ipv4() or ["0.0.0.0"]:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind((ip, 0))  # Windows шлёт 255.255.255.255 только в один интерфейс — шлём с каждого
+            for d in ["255.255.255.255"] + ([ip.rsplit(".", 1)[0] + ".255"] if ip != "0.0.0.0" else []):
+                try:
+                    s.sendto(hello, (d, proto.UDP_PORT))
+                except OSError:
+                    pass
+            s.settimeout(0.05)
+            socks.append(s)
+        except OSError:
+            continue
+    found, end = {}, time.time() + timeout
+    while time.time() < end:
+        for s in socks:
+            try:
+                data, (ip, _p) = s.recvfrom(2048)
+            except (socket.timeout, OSError):
+                continue
+            pkt = proto.parse(data)
+            if pkt and pkt.type == proto.CAPS:
+                found[ip] = proto.parse_caps(pkt)
+    for s in socks:
+        s.close()
+    return sorted(found.items())
+
+
 def open_link(port=None, host=None):
+    if host == "auto":
+        devs = discover()
+        if not devs:
+            raise SystemExit("[host] плат в сети не найдено (та же сеть? Wi-Fi задан? — python -m espdisp.wifi)")
+        host = devs[0][0]
+        print(f"[host] найдена плата {host}: {devs[0][1].firmware}" + (f" (ещё {len(devs) - 1})" if len(devs) > 1 else ""))
     if host:
         return UdpLink(host)
     return SerialLink(port)

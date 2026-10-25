@@ -12,6 +12,14 @@ MAGIC = b"ED"
 VERSION = 1
 
 HELLO, CAPS, FRAME, ACK, STATS, CONFIG, PING, PONG = range(1, 9)
+# Настройка Wi-Fi платы — только по USB
+WIFI_SET, WIFI_STATUS, WIFI_GET, WIFI_SCAN, WIFI_SCAN_RESULT = range(9, 14)
+WIFI_FORGET = 1  # флаг WIFI_SET: стереть сеть из NVS
+WIFI_OFF, WIFI_CONNECTING, WIFI_CONNECTED, WIFI_NO_AP, WIFI_AUTH_FAIL, WIFI_DISCONNECTED = range(6)
+WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
+                    "связь потеряна, переподключение"]
+WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "NVS (задана по USB)"]
+SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED = 0, 1, 2
 
@@ -19,8 +27,12 @@ HDR = struct.Struct("<2sBBHBBBBBBBBH")  # 16 байт
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 ACK_FMT = struct.Struct("<HBBI")
 STATS_FMT = struct.Struct("<IIIIIIIHH")
+WIFI_SET_FMT = struct.Struct("<B33s65s")
+WIFI_STATUS_FMT = struct.Struct("<BBbB4sB3x33s")
+WIFI_SCAN_FMT = struct.Struct("<BBBbBB33s")
 
 assert HDR.size == 16
+assert (WIFI_SET_FMT.size, WIFI_STATUS_FMT.size, WIFI_SCAN_FMT.size) == (99, 45, 39)  # = static_assert в proto.h
 
 
 @dataclass
@@ -67,6 +79,38 @@ class Stats:
     free_heap: int
     fps: float
     udp_lost: int = 0
+
+
+@dataclass
+class WifiStatus:
+    state: int
+    source: int
+    rssi: int
+    channel: int
+    ip: str  # "" — нет адреса
+    reason: int
+    ssid: str
+
+    def describe(self):
+        s = f"{WIFI_STATE_NAMES[self.state] if self.state < len(WIFI_STATE_NAMES) else self.state}"
+        if self.ssid:
+            s += f", сеть «{self.ssid}» ({WIFI_SOURCE_NAMES[self.source] if self.source < 3 else self.source})"
+        if self.ip:
+            s += f", IP {self.ip}, RSSI {self.rssi} дБм, канал {self.channel}"
+        if self.reason and self.state != WIFI_CONNECTED:
+            s += f", код {self.reason}"
+        return s
+
+
+@dataclass
+class ScanResult:
+    index: int
+    count: int
+    flags: int
+    rssi: int
+    channel: int
+    secure: bool
+    ssid: str
 
 
 # ---------- COBS ----------
@@ -163,6 +207,29 @@ def parse_ack(p: Packet) -> Ack:
 def parse_stats(p: Packet) -> Stats:
     up, shown, drop, crc, frm, rxb, heap, fps, udp_lost = STATS_FMT.unpack(p.payload[: STATS_FMT.size])
     return Stats(up, shown, drop, crc, frm, rxb, heap, fps / 100, udp_lost)
+
+
+def _cstr(b: bytes) -> str:
+    return b.split(b"\0")[0].decode("utf-8", "replace")
+
+
+def wifi_set_payload(ssid: str, password: str = "", forget=False) -> bytes:
+    sb, pb = ssid.encode("utf-8"), password.encode("utf-8")
+    if not forget and not 1 <= len(sb) <= 32:
+        raise ValueError("имя сети: 1–32 байта UTF-8")
+    if len(pb) > 64 or 0 < len(pb) < 8:
+        raise ValueError("пароль WPA: 8–64 символа (пустой — открытая сеть)")
+    return WIFI_SET_FMT.pack(WIFI_FORGET if forget else 0, sb, pb)
+
+
+def parse_wifi_status(p: Packet) -> WifiStatus:
+    st, src, rssi, ch, ip, reason, ssid = WIFI_STATUS_FMT.unpack(p.payload[: WIFI_STATUS_FMT.size])
+    return WifiStatus(st, src, rssi, ch, ".".join(map(str, ip)) if any(ip) else "", reason, _cstr(ssid))
+
+
+def parse_scan_result(p: Packet) -> ScanResult:
+    i, n, fl, rssi, ch, sec, ssid = WIFI_SCAN_FMT.unpack(p.payload[: WIFI_SCAN_FMT.size])
+    return ScanResult(i, n, fl, rssi, ch, bool(sec), _cstr(ssid))
 
 
 class StreamParser:

@@ -34,4 +34,19 @@ let a = new espd.AdaptiveQuality(50, 95, 40, 95);
 assert.deepEqual([0, 1, 2].map(() => a.update(30, 0.9)), [85, 75, 65]);
 a = new espd.AdaptiveQuality(30, 95, 40, 95);
 assert.deepEqual([0, 1, 2, 3].map(() => a.update(0, 0.97)), [95, 95, 95, 95]);
-console.log(`OK: ${n} векторов + CRC/адаптация`);
+// Wi-Fi: байты от host/espdisp/proto.py
+assert.equal(toHex(espd.wifiSetPayload("Дом-5G", "secret123")), "00d094d0bed0bc2d35470000000000000000000000000000000000000000000000007365637265743132330000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+assert.throws(() => espd.wifiSetPayload("net", "short"));
+const ws = espd.parseWifiStatus(hex("0202cd06c0a8014d00000000d094d0bed0bc000000000000000000000000000000000000000000000000000000"));
+assert.deepEqual([ws.state, ws.source, ws.rssi, ws.channel, ws.ip, ws.ssid], [2, 2, -51, 6, "192.168.1.77", "Дом"]);
+const sr = espd.parseScanResult(hex("020301ba0b01d0a1d0b5d182d18c00000000000000000000000000000000000000000000000000"));
+assert.deepEqual([sr.index, sr.count, sr.flags, sr.rssi, sr.channel, sr.secure, sr.ssid], [2, 3, 1, -70, 11, true, "Сеть"]);
+// UDP-фрагменты: WsLink.sendFrame режет так же, как host/espdisp/proto.py build_udp_frame
+const uf = JSON.parse(readFileSync(new URL("./udp_frag.json", import.meta.url)));
+const sent = [];
+const wl = new espd.WsLink("test");
+wl.alive = true; wl.ws = { readyState: 1, bufferedAmount: 0, send: (b) => sent.push(toHex(b)) };
+globalThis.WebSocket ??= { OPEN: 1 };
+await wl.sendFrame(513, hex(uf.payload), 160, 128, espd.ENC_JPEG);
+assert.deepEqual(sent, uf.frames);
+console.log(`OK: ${n} векторов + CRC/адаптация + Wi-Fi + UDP-фрагменты (${sent.length})`);
