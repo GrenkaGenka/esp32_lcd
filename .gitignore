@@ -15,3 +15,10 @@ compile_commands.json
 
 # AI assistant rules (project-local, not for sharing)
 GEMINI.md
+
+# Wi-Fi credentials (template: include/secrets.h.example)
+include/secrets.h
+
+# Python venv for host tools
+host/.venv/
+__pycache__/
