@@ -191,16 +191,10 @@ def _resize(img, w, h):
 def fit_frame(frame, w, h, mode="fit", order="RGB"):
     """Привести кадр к w×h. Режимы:
       fit — вписать целиком с чёрными полями; fill — заполнить экран, лишнее обрезать по краям;
-      stretch — растянуть без сохранения пропорций; crop — 1:1 без масштаба, центр (пиксель в пиксель).
+      stretch — растянуть без сохранения пропорций.
     order — порядок каналов источника ("RGB" или "BGRA"). Возвращает PIL.Image RGB."""
     sh, sw = frame.shape[:2]
-    if mode == "crop":
-        # сначала вырезать (дёшево), потом конвертировать только w×h
-        cw, ch = min(w, sw), min(h, sh)
-        left, top = (sw - cw) // 2, (sh - ch) // 2
-        small = frame[top : top + ch, left : left + cw]
-        nw, nh = cw, ch
-    elif mode == "fill":
+    if mode == "fill":
         # обрезать источник до пропорций дисплея ещё до масштаба — не уменьшать то, что выкинем
         if sw * h > sh * w:
             cw, ch = max(1, round(sh * w / h)), sh
@@ -220,7 +214,7 @@ def fit_frame(frame, w, h, mode="fit", order="RGB"):
         small = cv2.cvtColor(small, cv2.COLOR_BGRA2RGB)
     if (nw, nh) == (w, h):
         return Image.fromarray(np.ascontiguousarray(small))
-    out = np.zeros((h, w, 3), np.uint8)  # fit/crop: источник меньше экрана — поля
+    out = np.zeros((h, w, 3), np.uint8)  # fit: источник меньше экрана — поля
     ox, oy = (w - nw) // 2, (h - nh) // 2
     out[oy : oy + nh, ox : ox + nw] = small
     return Image.fromarray(out)

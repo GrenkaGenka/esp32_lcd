@@ -8,7 +8,7 @@
   --window "Chrome"              окно по заголовку/процессу/hwnd (0x1A2B); --region — область внутри окна
 Примеры (из папки host):
   python -m espdisp --port COM9 --window vlc --mode fill
-  python -m espdisp --port COM9 --pick --mode crop
+  python -m espdisp --port COM9 --pick --mode fill
   python -m espdisp --port COM9 --source test --enc raw
   python -m espdisp --host espdisp.local --monitor 2 --rotate 0      (Wi-Fi, портрет)
   python -m espdisp --find                                           (платы в сети)
@@ -49,8 +49,8 @@ def main():
     ap.add_argument("--window", help="захват окна: часть заголовка, имя процесса или hwnd 0x...")
     ap.add_argument("--window-frame", action="store_true", help="с рамкой и заголовком окна (по умолчанию — только содержимое)")
     ap.add_argument("--pick", action="store_true", help="выбрать область мышью")
-    ap.add_argument("--mode", default="fit", choices=["fit", "fill", "crop", "stretch"],
-                    help="fit — вписать с полями, fill — заполнить с обрезкой, crop — 1:1 центр, stretch — растянуть")
+    ap.add_argument("--mode", default="fit", choices=["fit", "fill", "stretch"],
+                    help="fit — вписать с полями, fill — заполнить с обрезкой, stretch — растянуть")
     ap.add_argument("--rotate", type=int, choices=[0, 1, 2, 3],
                     help="поворот дисплея: 1 — ландшафт (160x128, по умолчанию у профиля), 3 — ландшафт 180°, 0/2 — портрет")
     ap.add_argument("--enc", default="jpeg", choices=["raw", "jpeg"])

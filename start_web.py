@@ -1,4 +1,4 @@
-"""Запуск браузерной трансляции espdisp: раздаёт папку web/ на localhost и открывает страницу в Chrome/Edge.
+"""Запуск браузерной трансляции espdisp: раздаёт папку web/ на localhost и открывает страницу в браузере по умолчанию (--chromium — в Chrome/Edge).
 
   python start_web.py                # или двойной щелчок по файлу
   python start_web.py --port 8800 --no-open
@@ -311,7 +311,12 @@ def chromium_candidates():
                                       "microsoft-edge") if shutil.which(n)]
 
 
-def open_page(url):
+def open_page(url, chromium=False):
+    """По умолчанию — браузер, выбранный в системе; chromium=True — принудительно Chrome/Edge."""
+    if not chromium:
+        print("[web] открываю в браузере по умолчанию")
+        webbrowser.open(url)
+        return
     for c in chromium_candidates():
         if not os.path.exists(c):
             continue
@@ -332,6 +337,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-open", action="store_true", help="не открывать браузер")
+    ap.add_argument("--chromium", action="store_true",
+                    help="открыть в Chrome/Edge, а не в браузере по умолчанию (USB через Web Serial есть только там)")
     ap.add_argument("--discover", action="store_true", help="только найти платы в сети и выйти")
     args = ap.parse_args()
     if args.discover:
@@ -352,13 +359,13 @@ def main():
         # порт занят — скорее всего, сервер уже запущен из другого окна
         print(f"[web] порт {args.port} занят — сервер, видимо, уже работает; открываю {url}")
         if not args.no_open:
-            open_page(url)
+            open_page(url, args.chromium)
         return
 
     print(f"[web] {url}  (папка {WEB_DIR})")
     print("[web] Не закрывайте это окно, пока идёт трансляция. Ctrl+C — выход.")
     if not args.no_open:
-        open_page(url)
+        open_page(url, args.chromium)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

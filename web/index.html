@@ -33,6 +33,7 @@
          display: flex; align-items: center; justify-content: center; }
   .src video { max-width: 100%; max-height: 60vh; display: block; }
   .src canvas { position: absolute; cursor: crosshair; }
+  .src .zoom { position: absolute; top: 6px; right: 6px; z-index: 2; padding: 2px 8px; font-size: 16px; line-height: 1.2; }
   .src .empty { color: #8b929c; padding: 40px 12px; text-align: center; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
   label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 6px 0; }
@@ -80,7 +81,6 @@
     <button id="btnNet" class="primary">1. Плата по Wi-Fi</button>
     <button id="btnSrc">2. Вкладка, окно или экран</button>
     <button id="btnPart">2. Часть экрана</button>
-    <button id="btnArea" disabled>Выделить область…</button>
     <button id="btnRun" disabled>Старт</button>
     <span id="status" class="status">не подключено</span>
   </div>
@@ -106,9 +106,10 @@
         <div class="empty" id="srcEmpty">«Вкладка, окно или экран» — трансляция целиком;<br>«Часть экрана» — выбрать экран и выделить на нём область</div>
         <video id="video" muted playsinline hidden></video>
         <canvas id="sel" hidden></canvas>
+        <button id="btnArea" class="zoom" title="Увеличить: точнее выбрать область на весь экран" hidden>⤢</button>
       </div>
       <div class="hint">Тяните мышью по картинке — область; размер кратен экрану платы (×1, ×2 …), Shift — свободная рамка.
-        Внутри рамки — переместить, колесо — масштаб, двойной щелчок — весь кадр.</div>
+        Внутри рамки — переместить, за угол — изменить размер, колесо — масштаб, двойной щелчок — весь кадр.</div>
     </section>
 
     <section class="panel">
@@ -118,7 +119,6 @@
         <select id="mode">
           <option value="fit">fit — вписать с полями</option>
           <option value="fill">fill — заполнить, обрезать</option>
-          <option value="crop">crop — 1:1, центр</option>
           <option value="stretch">stretch — растянуть</option>
         </select></label>
       <label>Поворот
@@ -174,7 +174,7 @@
   </div>
   <canvas id="pcv"></canvas>
   <div class="phint">Тяните — новая рамка, её размер кратен экрану платы (×1 — пиксель в пиксель, ×2, ×3 …: уменьшение без потери чёткости).
-    Внутри рамки — переместить · колесо или +/− — крупнее/мельче · стрелки — сдвиг на 1 px (Shift — на 10) ·
+    Внутри рамки — переместить · за угол — изменить размер · колесо или +/− — крупнее/мельче · стрелки — сдвиг на 1 px (Shift — на 10) ·
     Shift при выделении — свободная рамка · Enter — готово · Esc — отмена</div>
 </div>
 
@@ -332,11 +332,16 @@ $("btnArea").onclick = () => openPicker();
 async function openSource(surface, pick) {
   try {
     stream?.getTracks().forEach((t) => t.stop());
+    // CaptureController: после «Поделиться» Chrome по умолчанию переключается на захваченное окно/вкладку,
+    // перекрывая нашу страницу. setFocusBehavior нужно вызвать сразу после выбора, пока фокус не ушёл.
+    const controller = "CaptureController" in window ? new CaptureController() : null;
     stream = await navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 30, max: 60 }, displaySurface: surface },
       audio: false, preferCurrentTab: false, selfBrowserSurface: "exclude", surfaceSwitching: "include",
       monitorTypeSurfaces: "include",
+      ...(controller && { controller }),
     });
+    try { controller?.setFocusBehavior("no-focus-change"); } catch {}  // для экрана целиком не применимо — не страшно
     video.srcObject = stream;
     await video.play();
     video.hidden = sel.hidden = false;
@@ -446,6 +451,9 @@ function paintRect(c, r, s, ox, oy, cw, ch, font = 13) {
   c.fillRect(0, 0, cw, y); c.fillRect(0, y + h, cw, ch - y - h);
   c.fillRect(0, y, x, h); c.fillRect(x + w, y, cw - x - w, h);
   c.strokeStyle = r.k ? "#3fb950" : "#e3a341"; c.lineWidth = 2; c.strokeRect(x + 1, y + 1, w - 2, h - 2);
+  const hs = Math.max(6, Math.round(font * 0.6));  // маркеры углов: за них рамку можно тянуть
+  c.fillStyle = "#fff";
+  for (const [hx, hy] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) c.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
   const label = r.k ? `${r.w}×${r.h}  ×${r.k}` : `${r.w}×${r.h}`;
   c.font = `600 ${font}px system-ui`;
   const tw = c.measureText(label).width + 10, th = font + 6;
@@ -455,20 +463,38 @@ function paintRect(c, r, s, ox, oy, cw, ch, font = 13) {
 }
 
 /** Мышь/колесо на canvas: новая рамка, перемещение, масштаб. toSrc(e) -> {x, y} в пикселях источника. */
-function attachSelector(cv, toSrc, get, set) {
+const HANDLE_PX = 10;  // допуск попадания в угол рамки, экранные пиксели
+
+/** Угол рамки под точкой p: {anchor — противоположный угол (неподвижный), cursor} или null. tol — допуск в пикселях источника. */
+function cornerAt(r, p, tol) {
+  if (!r) return null;
+  for (const [fx, fy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    if (Math.abs(p.x - (r.x + fx * r.w)) <= tol && Math.abs(p.y - (r.y + fy * r.h)) <= tol)
+      return { anchor: { x: r.x + (1 - fx) * r.w, y: r.y + (1 - fy) * r.h }, cursor: fx === fy ? "nwse-resize" : "nesw-resize" };
+  }
+  return null;
+}
+
+/** Мышь/колесо на canvas: новая рамка, перемещение, изменение размера за угол, масштаб.
+ *  toSrc(e) -> {x, y} в пикселях источника; srcPerPx() — пикселей источника в одном экранном пикселе. */
+function attachSelector(cv, toSrc, get, set, srcPerPx) {
   let drag = null;
   const pt = (e) => { const p = toSrc(e); return Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null; };
+  const tolOf = () => HANDLE_PX * (srcPerPx() || 0);
   cv.addEventListener("pointerdown", (e) => {
     const p = pt(e), r = get();
     if (!p) return;
-    drag = inRect(r, p) ? { move: true, p, r } : { move: false, p };
+    const c = cornerAt(r, p, tolOf());
+    drag = c ? { resize: true, anchor: c.anchor, free: !r.k }
+             : inRect(r, p) ? { move: true, p, r } : { move: false, p };
     cv.setPointerCapture(e.pointerId);
   });
   cv.addEventListener("pointermove", (e) => {
     const p = pt(e);
     if (!p) return;
-    if (!drag) { cv.style.cursor = inRect(get(), p) ? "move" : "crosshair"; return; }
-    const nr = drag.move ? moveRect(drag.r, p.x - drag.p.x, p.y - drag.p.y)
+    if (!drag) { cv.style.cursor = cornerAt(get(), p, tolOf())?.cursor ?? (inRect(get(), p) ? "move" : "crosshair"); return; }
+    const nr = drag.resize ? rectFromDrag(drag.anchor.x, drag.anchor.y, p.x, p.y, drag.free || e.shiftKey)
+             : drag.move ? moveRect(drag.r, p.x - drag.p.x, p.y - drag.p.y)
                          : rectFromDrag(drag.p.x, drag.p.y, p.x, p.y, e.shiftKey);
     if (nr) set(nr);
   });
@@ -508,10 +534,10 @@ function setRegion(r) {
   clearTimeout(regionLogT);
   regionLogT = setTimeout(() => log(`область: ${describe(region)}`), 400);  // в журнал — когда рамку отпустили
 }
-attachSelector(sel, (e) => { const { k } = selScale(); return { x: e.offsetX * k, y: e.offsetY * k }; }, () => region, setRegion);
+attachSelector(sel, (e) => { const { k } = selScale(); return { x: e.offsetX * k, y: e.offsetY * k }; }, () => region, setRegion, () => selScale().k);
 sel.addEventListener("dblclick", () => setRegion(null));
 
-// --- полноэкранный выбор области («Часть экрана», «Выделить область…») ---
+// --- полноэкранный выбор области («Часть экрана», кнопка ⤢ на превью) ---
 
 const picker = $("picker"), pcv = $("pcv");
 let pRegion = null, pView = { s: 0, ox: 0, oy: 0, dpr: 1 }, pRaf = 0;  // s = 0 — ещё не нарисовано: мышь игнорируется
@@ -551,7 +577,7 @@ function paintPicker() {
 }
 
 attachSelector(pcv, (e) => ({ x: (e.offsetX * pView.dpr - pView.ox) / pView.s, y: (e.offsetY * pView.dpr - pView.oy) / pView.s }),
-               () => pRegion, (r) => { pRegion = r; });
+               () => pRegion, (r) => { pRegion = r; }, () => pView.dpr / (pView.s || 1));
 pcv.tabIndex = 0;
 pcv.addEventListener("dblclick", () => { pRegion = null; });
 $("pOk").onclick = () => closePicker(true);
@@ -612,14 +638,9 @@ function renderFrame() {
   } else if (mode === "fill") {
     if (sw * H > sh * W) { const cw = sh * W / H; sx += (sw - cw) / 2; sw = cw; }
     else { const ch = sw * H / W; sy += (sh - ch) / 2; sh = ch; }
-  } else if (mode === "crop") {
-    const cw = Math.min(W, sw), ch = Math.min(H, sh);
-    sx += (sw - cw) >> 1; sy += (sh - ch) >> 1; sw = cw; sh = ch;
-    dw = cw; dh = ch; dx = (W - cw) >> 1; dy = (H - ch) >> 1;
   }
   wctx.fillStyle = "#000";
   wctx.fillRect(0, 0, W, H);
-  wctx.imageSmoothingEnabled = mode !== "crop";
   wctx.imageSmoothingQuality = "high";
   const d = downscale(latest || video, sx, sy, sw, sh, dw, dh);
   wctx.drawImage(d.src, d.x, d.y, d.w, d.h, dx, dy, dw, dh);
@@ -650,7 +671,7 @@ function encodeJpeg(q) {
 $("btnRun").onclick = () => (running ? stop() : start());
 function updateButtons() {
   $("btnRun").disabled = !(link && stream);
-  $("btnArea").disabled = !stream;
+  $("btnArea").hidden = !stream;
   $("btnRun").textContent = running ? "Стоп" : "Старт";
   $("btnRun").className = running ? "" : "primary";
 }

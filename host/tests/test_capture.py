@@ -23,7 +23,7 @@ def frame(w, h):
 
 class FitTest(unittest.TestCase):
     def test_sizes(self):
-        for mode in ("fit", "fill", "crop", "stretch"):
+        for mode in ("fit", "fill", "stretch"):
             for sw, sh in ((2560, 1600), (100, 300), (160, 128), (50, 40)):
                 img = fit_frame(frame(sw, sh), 160, 128, mode)
                 self.assertEqual(img.size, (160, 128), (mode, sw, sh))
@@ -38,21 +38,10 @@ class FitTest(unittest.TestCase):
         self.assertEqual(a[64, 0].tolist(), [255, 0, 0])
         self.assertEqual(a[64, 159].tolist(), [0, 0, 255])
 
-    def test_crop_is_pixel_exact(self):
-        src = frame(400, 300)
-        a = np.asarray(fit_frame(src, 160, 128, "crop"))
-        np.testing.assert_array_equal(a, src[86:214, 120:280])
-        self.assertEqual(a[64, 80].tolist(), [0, 255, 0])  # центр источника — центр дисплея
-
-    def test_crop_small_source_centered(self):
-        a = np.asarray(fit_frame(frame(50, 40), 160, 128, "crop"))
-        self.assertEqual(a[0, 0].tolist(), [0, 0, 0])
-        self.assertEqual(a[64, 80].tolist(), [0, 255, 0])
-
     def test_bgra_order(self):
         bgra = np.zeros((128, 160, 4), np.uint8)
         bgra[..., 0] = 255  # синий в BGRA
-        a = np.asarray(fit_frame(bgra, 160, 128, "crop", "BGRA"))
+        a = np.asarray(fit_frame(bgra, 160, 128, "fit", "BGRA"))
         self.assertEqual(a[0, 0].tolist(), [0, 0, 255])
 
 
