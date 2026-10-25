@@ -16,6 +16,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from .capture import DxcamSource, MssSource
+from .screens import Target
 from .link import open_link
 from .stream import Streamer
 
@@ -33,7 +34,7 @@ def main():
 
     if sys.platform == "win32":
         # координаты Tk в физических пикселях — как у DXGI-захвата
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # noqa: до Target (тот вызывает повторно — без вреда)
 
     root = tk.Tk()
     root.title("espdisp latency")
@@ -70,10 +71,11 @@ def main():
 
     def worker():
         try:
-            src = DxcamSource(0, (x, y, w, h)) if sys.platform == "win32" else MssSource(1, (x, y, w, h))
+            target = Target(rect=(x, y, w, h))
+            src = DxcamSource(target) if sys.platform == "win32" else MssSource(target)
         except Exception as e:  # dxcam недоступен — запасной путь
             print(f"[latency] dxcam: {e}; использую mss")
-            src = MssSource(1, (x, y, w, h))
+            src = MssSource(Target(rect=(x, y, w, h)))
         dev = open_link(args.port, args.host)
         st = Streamer(dev, src, args.enc, args.quality, 2, args.fps, 2, "stretch", not args.no_adaptive)
         try:
