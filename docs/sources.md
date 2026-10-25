@@ -62,7 +62,7 @@ macOS: `--list`/`--window` через Quartz (`pyobjc-framework-Quartz`), зах
 ## D. Вкладка браузера (Web Serial)
 
 ```
-python -m espdisp.web          # раздаёт web/ на http://localhost:8765 и открывает браузер
+python start_web.py            # из корня проекта (или двойной щелчок): сервер web/ на http://localhost:8765 + Chrome/Edge
 ```
 
 Chrome или Edge (Web Serial есть только в Chromium; Firefox/Safari — нет). «Подключить плату» → выбрать

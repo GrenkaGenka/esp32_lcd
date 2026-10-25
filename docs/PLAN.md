@@ -310,7 +310,7 @@ GPIO18 проверим в фазе 1 — не критично, CS=10 оста�
   кода не требуется (новый монитор виден в `--list`); **драйвер не установлен — не проверено**.
 - [~] macOS: окна через Quartz (`CGWindowList`) + захват `mss` — написано, покрыто тестом с поддельным Quartz,
   **на Mac не запускалось**. ScreenCaptureKit-бэкенд и виртуальный монитор (DeskPad/BetterDisplay) — нет Mac.
-- [x] Браузер: `web/index.html` + `espd.js` + `encoder.js`, сервер `python -m espdisp.web`: `getDisplayMedia` →
+- [x] Браузер: `web/index.html` + `espd.js` + `encoder.js`, запуск `python start_web.py` (корень проекта): `getDisplayMedia` →
   `MediaStreamTrackProcessor` → canvas → JPEG в Worker → Web Serial, тот же протокол; область мышью, режимы, поворот,
   адаптивное качество. Проверено с эмулятором платы и **с настоящей платой в Chrome — картинка идёт**
   (первая попытка не подключалась: сброс чипа через DTR/RTS, исправлено).
