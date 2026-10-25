@@ -168,15 +168,18 @@ def cmd_uart(args):
 def cmd_tcp(args):
     sock = socket.create_connection((args.host, 5006), timeout=5)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.settimeout(0.05)
-
     def read_some():
+        sock.settimeout(0.05)  # короткий таймаут только на чтение
         try:
             return sock.recv(4096)
         except socket.timeout:
             return b""
 
-    io = LineIO(sock.sendall, read_some)
+    def write_all(data):
+        sock.settimeout(10)  # запись большого блока может ждать окна TCP
+        sock.sendall(data)
+
+    io = LineIO(write_all, read_some)
     io.write(b"INFO\n")
     print(io.readline(prefix="INFO"))
     print(fmt_rtt("TCP", rtt_test(io)))

@@ -17,6 +17,10 @@ class AdaptiveQuality:
 
     def update(self, acked_fps, busy):
         """Вызывать раз в секунду. Возвращает новое качество."""
+        if acked_fps == 0:
+            # ни одного ACK — связь оборвалась (перезагрузка, сеть), это не перегрузка: q не трогать
+            self._calm = 0
+            return self.q
         behind = self.target > 0 and acked_fps < 0.9 * self.target
         if busy > self.busy_hi or (behind and busy > self.busy_lo):
             # мультипликативно-подобное снижение: сильнее, если отстаём сильно

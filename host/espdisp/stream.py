@@ -24,17 +24,14 @@ def connect_loop(dev, rotate=None, log=print, stop=None):
         try:
             caps = dev.connect()
             if rotate is not None and caps.rotation != rotate:
-                dev._caps_evt.clear()
-                dev.send(proto.build(proto.CONFIG, bytes([rotate, 0, 0, 0])))
-                dev._caps_evt.wait(2)
-                caps = dev.caps
+                caps = dev.config_rotation(rotate)
             log(
-                f"[host] подключено {dev.port}: {caps.firmware}, {caps.profile}, "
+                f"[host] подключено {dev.name}: {caps.firmware}, {caps.profile}, "
                 f"{caps.width}x{caps.height} rot {caps.rotation}, буферов {caps.rx_buffers}"
             )
             return caps
         except (serial.SerialException, OSError, TimeoutError) as e:
-            log(f"[host] нет связи с {dev.port}: {e}; повтор через 1 с")
+            log(f"[host] нет связи с {dev.name}: {e}; повтор через 1 с")
             dev.close()
             time.sleep(1)
     return None
@@ -158,7 +155,7 @@ class Streamer:
             f"lat {row['lat_ms']:5.1f} dec {row['dec_ms']:4.1f} ms | busy {100 * busy:3.0f}% (wait {100 * wait_frac:3.0f}%) | "
             f"cap {row['cap']:4.1f} conv {row['conv']:4.1f} enc {row['enc']:4.1f} send {row['send']:4.1f} ms | "
             f"CPU {row['cpu']:4.1f}% ({row['cpu_core']:4.1f}% ядра) idle {acc['idle']}"
-            + (f" | dev {s.fps:4.1f} fps crc {s.crc_errors} frm {s.framing_errors}" if s else "")
+            + (f" | dev {s.fps:4.1f} fps crc {s.crc_errors} frm {s.framing_errors} udp_lost {s.udp_lost}" if s else "")
         )
         if self.ctl:
             self.quality = self.ctl.update(ack_fps, busy)

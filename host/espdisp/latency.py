@@ -16,13 +16,15 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from .capture import DxcamSource, MssSource
-from .link import Device
+from .link import open_link
 from .stream import Streamer
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", required=True)
+    tgt = ap.add_mutually_exclusive_group(required=True)
+    tgt.add_argument("--port", help="USB: COM-порт (Windows) или /dev/tty...")
+    tgt.add_argument("--host", help="Wi-Fi: espdisp.local или IP")
     ap.add_argument("--enc", default="jpeg", choices=["raw", "jpeg"])
     ap.add_argument("--quality", type=int, default=95)
     ap.add_argument("--fps", type=float, default=30)
@@ -72,7 +74,7 @@ def main():
         except Exception as e:  # dxcam недоступен — запасной путь
             print(f"[latency] dxcam: {e}; использую mss")
             src = MssSource(1, (x, y, w, h))
-        dev = Device(args.port)
+        dev = open_link(args.port, args.host)
         st = Streamer(dev, src, args.enc, args.quality, 2, args.fps, 2, "stretch", not args.no_adaptive)
         try:
             st.run(stop=stop)

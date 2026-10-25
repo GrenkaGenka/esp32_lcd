@@ -4,19 +4,22 @@
   python -m espdisp --port COM9 --source dxcam --region 0,0,800,640
   python -m espdisp --port COM9 --source test --enc raw
   python -m espdisp --port COM9 --source mss --monitor 1 --mode fill
-Замер задержки «экран -> дисплей»: python -m espdisp.latency --port COM9
+  python -m espdisp --host espdisp.local --source dxcam      (Wi-Fi)
+Замер задержки «экран -> дисплей»: python -m espdisp.latency --port COM9 | --host espdisp.local
 """
 
 import argparse
 
 from .capture import open_source
-from .link import Device
+from .link import open_link
 from .stream import Streamer
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", required=True)
+    tgt = ap.add_mutually_exclusive_group(required=True)
+    tgt.add_argument("--port", help="USB: COM-порт (Windows) или /dev/tty...")
+    tgt.add_argument("--host", help="Wi-Fi: espdisp.local или IP")
     ap.add_argument("--source", default="dxcam", choices=["test", "test-heavy", "mss", "dxcam"])
     ap.add_argument("--monitor", type=int)
     ap.add_argument("--region", help="x,y,w,h в пикселях монитора")
@@ -33,7 +36,7 @@ def main():
 
     region = tuple(int(v) for v in args.region.split(",")) if args.region else None
     src = open_source(args.source, args.monitor, region)
-    dev = Device(args.port)
+    dev = open_link(args.port, args.host)
     st = Streamer(dev, src, args.enc, args.quality, args.subsampling, args.fps, args.window, args.mode,
                   not args.no_adaptive, args.rotate)
     try:

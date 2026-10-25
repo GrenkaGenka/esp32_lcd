@@ -4,6 +4,9 @@
 //
 // Пакет = PktHdr (16 Б) + payload[len] + CRC32 (4 Б, zlib/IEEE, по hdr+payload)
 // На последовательном канале: COBS(пакет) + 0x00 — разделитель, ресинхронизация по нулю.
+// По UDP: один пакет = одна датаграмма (без COBS). FRAME больше ESPD_UDP_FRAG режется на фрагменты:
+//   frag_idx/frag_cnt, payload каждого (кроме последнего) ровно ESPD_UDP_FRAG байт,
+//   смещение = frag_idx * ESPD_UDP_FRAG; x/y/w/h/enc одинаковые во всех фрагментах.
 // Все поля little-endian.
 // ============================================================
 #pragma once
@@ -77,7 +80,7 @@ struct EspdStats {
   uint32_t rx_bytes;        // за всё время
   uint32_t free_heap;
   uint16_t fps_x100;        // показанных кадров/с за последнюю секунду ×100
-  uint16_t reserved;
+  uint16_t udp_lost;        // UDP: кадров, собранных не полностью (потеря фрагмента), с переполнением
 };
 
 struct EspdConfig {
@@ -92,3 +95,7 @@ static constexpr uint32_t ESPD_CRC_SIZE = 4;
 // Максимальный payload: полный кадр GRAM ST7735 132×162 RGB565
 static constexpr uint32_t ESPD_MAX_PAYLOAD = 132 * 162 * 2;
 static constexpr uint32_t ESPD_MAX_PACKET = sizeof(EspdHdr) + ESPD_MAX_PAYLOAD + ESPD_CRC_SIZE;
+
+// UDP: порт устройства и размер фрагмента (16 + 1400 + 4 = 1420 Б — без IP-фрагментации при MTU 1500)
+static constexpr uint16_t ESPD_UDP_PORT = 5005;
+static constexpr uint16_t ESPD_UDP_FRAG = 1400;

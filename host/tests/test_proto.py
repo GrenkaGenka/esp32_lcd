@@ -94,6 +94,22 @@ class PacketTest(unittest.TestCase):
             got += list(parser.feed(wire[i : i + 7]))
         self.assertEqual(len(got), 3)
 
+    def test_udp_fragments(self):
+        payload = os.urandom(proto.UDP_FRAG * 3 + 123)
+        frags = proto.build_udp_frame(payload, 9, 0, 0, 160, 128, proto.ENC_JPEG)
+        self.assertEqual(len(frags), 4)
+        out = bytearray(len(payload))
+        for i, f in enumerate(frags):
+            self.assertLessEqual(len(f), 16 + proto.UDP_FRAG + 4)  # без IP-фрагментации
+            raw = proto.parse(f)
+            self.assertIsNotNone(raw)
+            _m, _v, _t, fid, fi, fc, *_ = proto.HDR.unpack(f[:16])
+            self.assertEqual((fid, fi, fc), (9, i, 4))
+            if i < 3:
+                self.assertEqual(len(raw.payload), proto.UDP_FRAG)
+            out[fi * proto.UDP_FRAG : fi * proto.UDP_FRAG + len(raw.payload)] = raw.payload
+        self.assertEqual(bytes(out), payload)
+
     def test_struct_sizes(self):
         # должны совпадать с include/proto.h
         self.assertEqual(proto.HDR.size, 16)

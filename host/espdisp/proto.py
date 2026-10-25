@@ -66,6 +66,7 @@ class Stats:
     rx_bytes: int
     free_heap: int
     fps: float
+    udp_lost: int = 0
 
 
 # ---------- COBS ----------
@@ -110,11 +111,31 @@ def cobs_decode(enc: bytes):
 # ---------- Пакеты ----------
 
 
-def build(ptype, payload=b"", frame_id=0, x=0, y=0, w=0, h=0, enc=0, flags=0) -> bytes:
-    """Готовый к отправке пакет: COBS(hdr + payload + crc) + 0x00."""
-    hdr = HDR.pack(MAGIC, VERSION, ptype, frame_id & 0xFFFF, 0, 1, x, y, w, h, enc, flags, len(payload))
+UDP_PORT = 5005
+UDP_FRAG = 1400  # payload фрагмента FRAME по UDP (все, кроме последнего)
+
+
+def build_raw(ptype, payload=b"", frame_id=0, x=0, y=0, w=0, h=0, enc=0, flags=0, frag_idx=0, frag_cnt=1) -> bytes:
+    """Пакет без обрамления: hdr + payload + crc (для UDP — одна датаграмма)."""
+    hdr = HDR.pack(MAGIC, VERSION, ptype, frame_id & 0xFFFF, frag_idx, frag_cnt, x, y, w, h, enc, flags, len(payload))
     body = hdr + payload
-    return cobs_encode(body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)) + b"\x00"
+    return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def build(ptype, payload=b"", frame_id=0, x=0, y=0, w=0, h=0, enc=0, flags=0) -> bytes:
+    """Пакет для последовательного канала: COBS(hdr + payload + crc) + 0x00."""
+    return cobs_encode(build_raw(ptype, payload, frame_id, x, y, w, h, enc, flags)) + b"\x00"
+
+
+def build_udp_frame(payload, frame_id, x, y, w, h, enc):
+    """FRAME, порезанный на датаграммы по UDP_FRAG байт payload."""
+    cnt = max(1, -(-len(payload) // UDP_FRAG))
+    if cnt > 255:
+        raise ValueError("кадр слишком велик для UDP")
+    return [
+        build_raw(FRAME, payload[i * UDP_FRAG : (i + 1) * UDP_FRAG], frame_id, x, y, w, h, enc, 0, i, cnt)
+        for i in range(cnt)
+    ]
 
 
 def parse(raw: bytes):
@@ -140,8 +161,8 @@ def parse_ack(p: Packet) -> Ack:
 
 
 def parse_stats(p: Packet) -> Stats:
-    up, shown, drop, crc, frm, rxb, heap, fps, _r = STATS_FMT.unpack(p.payload[: STATS_FMT.size])
-    return Stats(up, shown, drop, crc, frm, rxb, heap, fps / 100)
+    up, shown, drop, crc, frm, rxb, heap, fps, udp_lost = STATS_FMT.unpack(p.payload[: STATS_FMT.size])
+    return Stats(up, shown, drop, crc, frm, rxb, heap, fps / 100, udp_lost)
 
 
 class StreamParser:

@@ -30,6 +30,12 @@ class AdaptTest(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(c.update(acked_fps=16, busy=0.2), 95)
 
+    def test_outage_is_not_congestion(self):
+        # перезагрузка устройства: ACK нет, окно забито — качество не снижать
+        c = AdaptiveQuality(30, q_start=95)
+        for _ in range(4):
+            self.assertEqual(c.update(acked_fps=0, busy=0.97), 95)
+
     def test_limits(self):
         c = AdaptiveQuality(30, q_start=45, q_min=40)
         for _ in range(5):
