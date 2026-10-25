@@ -16,7 +16,7 @@ class Device:
         self.stats = None
         self.parser = proto.StreamParser()
         self.inflight = {}  # frame_id -> время отправки
-        self.acks = []  # (Ack, задержка с) — забирает вызывающий
+        self.acks = []  # (Ack, задержка от отправки, с; время прихода perf_counter) — забирает вызывающий
         self.pongs = []
         self._lock = threading.Lock()
         self._caps_evt = threading.Event()
@@ -85,9 +85,10 @@ class Device:
             self._caps_evt.set()
         elif pkt.type == proto.ACK:
             ack = proto.parse_ack(pkt)
+            now = time.perf_counter()
             with self._lock:
                 t = self.inflight.pop(ack.frame_id, None)
-                self.acks.append((ack, time.perf_counter() - t if t else None))
+                self.acks.append((ack, now - t if t else None, now))
         elif pkt.type == proto.STATS:
             self.stats = proto.parse_stats(pkt)
         elif pkt.type == proto.PONG:

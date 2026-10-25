@@ -2,6 +2,7 @@
 
 Источник отдаёт RGB numpy (H, W, 3) uint8.
   test  — анимированная тестовая таблица (для замеров, не зависит от экрана)
+  test-heavy — то же + шум на каждом кадре (плохо сжимается, нагружает канал)
   mss   — захват экрана, Windows/macOS/Linux
   dxcam — DXGI Desktop Duplication, только Windows (быстрее mss)
 """
@@ -18,15 +19,20 @@ class TestSource:
 
     order = "RGB"
 
-    def __init__(self, w=640, h=512):
+    def __init__(self, w=640, h=512, heavy=False):
         self.w, self.h = w, h
         self.n = 0
+        self.heavy = heavy  # шум на каждом кадре: JPEG почти не сжимается — проверка адаптации качества
+        self._rng = np.random.default_rng(0)
         y, x = np.mgrid[0:h, 0:w]
         self._bg = np.stack([x * 255 // w, y * 255 // h, np.full_like(x, 128)], -1).astype(np.uint8)
         self._font = ImageFont.load_default(size=h // 6)
 
     def grab(self):
-        img = Image.fromarray(self._bg.copy())
+        bg = self._bg.copy()
+        if self.heavy:
+            bg ^= self._rng.integers(0, 256, bg.shape, dtype=np.uint8) & 0xF8
+        img = Image.fromarray(bg)
         d = ImageDraw.Draw(img)
         bx = (self.n * 8) % self.w
         d.rectangle([bx, 0, bx + self.w // 16, self.h], fill=(255, 255, 0))
@@ -60,25 +66,29 @@ class MssSource:
 
 
 class DxcamSource:
-    order = "RGB"
+    # BGRA без конвертации в dxcam: перевод в RGB — уже на уменьшенном кадре (в fit_frame)
+    order = "BGRA"
 
     def __init__(self, monitor=0, region=None):
         import dxcam
 
-        self._cam = dxcam.create(output_idx=monitor, output_color="RGB")
+        self._cam = dxcam.create(output_idx=monitor, output_color="BGRA")
         self._region = None
         if region:
             x, y, w, h = region
             self._region = (x, y, x + w, y + h)
         self._last = None
+        self.changed = True  # изменился ли экран с прошлого grab()
 
     def grab(self):
         frame = self._cam.grab(region=self._region)
-        if frame is not None:  # None — экран не изменился с прошлого захвата
+        self.changed = frame is not None  # None — DXGI: экран не менялся
+        if frame is not None:
             self._last = frame
         while self._last is None:
             time.sleep(0.005)
             self._last = self._cam.grab(region=self._region)
+            self.changed = True
         return self._last
 
     def close(self):
@@ -88,6 +98,8 @@ class DxcamSource:
 def open_source(name, monitor=None, region=None):
     if name == "test":
         return TestSource()
+    if name == "test-heavy":
+        return TestSource(heavy=True)
     if name == "mss":
         return MssSource(monitor if monitor is not None else 1, region)
     if name == "dxcam":
