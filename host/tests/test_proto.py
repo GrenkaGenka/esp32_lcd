@@ -1,0 +1,113 @@
+"""Юнит-тесты host-части протокола ESPD (запуск из папки host: python -m unittest discover tests)."""
+
+import os
+import random
+import struct
+import unittest
+import zlib
+
+from espdisp import proto
+
+
+def ref_cobs_encode(data: bytes) -> bytes:
+    """Эталонный побайтовый COBS-кодер (как cobsEncode в src/proto/cobs.h)."""
+    out = bytearray([0])
+    code_pos, code = 0, 1
+    for b in data:
+        if b == 0:
+            out[code_pos] = code
+            code_pos = len(out)
+            out.append(0)
+            code = 1
+        else:
+            out.append(b)
+            code += 1
+            if code == 0xFF:
+                out[code_pos] = code
+                code_pos = len(out)
+                out.append(0)
+                code = 1
+    out[code_pos] = code
+    return bytes(out)
+
+
+EDGE_CASES = [
+    b"",
+    b"\x00",
+    b"\x00\x00",
+    b"\x01",
+    b"\xff" * 253,
+    b"\xff" * 254,
+    b"\xff" * 255,
+    b"\xff" * 254 + b"\x00",
+    b"\x00" + b"\x11" * 254 + b"\x00",
+    b"\x00" * 1000,
+    b"\xff" * 40960,  # белый кадр RGB565
+    b"\x00" * 40960,  # чёрный кадр
+]
+
+
+class CobsTest(unittest.TestCase):
+    def check(self, data):
+        enc = proto.cobs_encode(data)
+        self.assertNotIn(0, enc)
+        self.assertEqual(enc, ref_cobs_encode(data), "быстрый кодер расходится с эталоном")
+        self.assertEqual(proto.cobs_decode(enc), data)
+
+    def test_edges(self):
+        for d in EDGE_CASES:
+            with self.subTest(n=len(d)):
+                self.check(d)
+
+    def test_random(self):
+        rnd = random.Random(1)
+        for _ in range(300):
+            n = rnd.randrange(0, 3000)
+            zeros = rnd.random()
+            d = bytes(0 if rnd.random() < zeros * 0.2 else rnd.randrange(1, 256) for _ in range(n))
+            self.check(d)
+
+
+class PacketTest(unittest.TestCase):
+    def test_roundtrip(self):
+        payload = os.urandom(160 * 128 * 2)
+        wire = proto.build(proto.FRAME, payload, 1234, 0, 0, 160, 128, proto.ENC_RAW565)
+        self.assertEqual(wire[-1], 0)
+        pkts = list(proto.StreamParser().feed(b"garbage\x00" + wire))
+        self.assertEqual(len(pkts), 1)
+        p = pkts[0]
+        self.assertEqual((p.type, p.frame_id, p.w, p.h, p.enc), (proto.FRAME, 1234, 160, 128, 0))
+        self.assertEqual(p.payload, payload)
+
+    def test_crc_detects_corruption(self):
+        raw = proto.cobs_decode(proto.build(proto.PING, b"hello")[:-1])
+        self.assertIsNotNone(proto.parse(raw))
+        bad = bytearray(raw)
+        bad[20] ^= 0x01
+        self.assertIsNone(proto.parse(bytes(bad)))
+
+    def test_split_feed(self):
+        wire = proto.build(proto.PING, b"x" * 50) * 3
+        parser = proto.StreamParser()
+        got = []
+        for i in range(0, len(wire), 7):  # по кусочкам, как из USB
+            got += list(parser.feed(wire[i : i + 7]))
+        self.assertEqual(len(got), 3)
+
+    def test_struct_sizes(self):
+        # должны совпадать с include/proto.h
+        self.assertEqual(proto.HDR.size, 16)
+        self.assertEqual(proto.CAPS_FMT.size, 52)
+        self.assertEqual(proto.ACK_FMT.size, 8)
+        self.assertEqual(proto.STATS_FMT.size, 32)
+
+    def test_crc_matches_zlib(self):
+        body = b"\x45\x44\x01\x07" + bytes(12)
+        wire = proto.build(proto.PING)
+        raw = proto.cobs_decode(wire[:-1])
+        self.assertEqual(struct.unpack("<I", raw[-4:])[0], zlib.crc32(raw[:-4]) & 0xFFFFFFFF)
+        self.assertEqual(len(body), 16)
+
+
+if __name__ == "__main__":
+    unittest.main()
