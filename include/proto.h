@@ -32,6 +32,7 @@ enum EspdType : uint8_t {
   ESPD_WIFI_GET = 11,     // ПК -> ESP: запрос WIFI_STATUS
   ESPD_WIFI_SCAN = 12,    // ПК -> ESP: поиск сетей; в ответ серия WIFI_SCAN_RESULT, последний — с флагом LAST
   ESPD_WIFI_SCAN_RESULT = 13,
+  ESPD_INPUT = 14,  // ESP -> ПК: EspdInput (джойстик) при изменении и раз в ~200 мс
 };
 
 enum EspdEnc : uint8_t {
@@ -126,6 +127,15 @@ struct EspdWifiStatus {
   char ssid[33];
 };
 
+// Джойстик: сырые отсчёты АЦП 0..4095 (центр ~2048; калибровка и мёртвая зона — на ПК) и кнопки
+enum EspdInputButtons : uint8_t { ESPD_BTN_SW = 1 };
+
+struct EspdInput {
+  uint16_t x, y;
+  uint8_t buttons;  // EspdInputButtons
+  uint8_t reserved;
+};
+
 enum EspdScanFlags : uint8_t { ESPD_SCAN_LAST = 1, ESPD_SCAN_EMPTY = 2 };
 
 struct EspdWifiScanResult {
@@ -142,6 +152,7 @@ static_assert(sizeof(EspdHdr) == 16, "EspdHdr must be 16 bytes");
 static_assert(sizeof(EspdWifiSet) == 99, "EspdWifiSet must be 99 bytes");
 static_assert(sizeof(EspdWifiStatus) == 45, "EspdWifiStatus must be 45 bytes");
 static_assert(sizeof(EspdWifiScanResult) == 39, "EspdWifiScanResult must be 39 bytes");
+static_assert(sizeof(EspdInput) == 6, "EspdInput must be 6 bytes");
 
 static constexpr uint32_t ESPD_CRC_SIZE = 4;
 // Максимальный payload: полный кадр GRAM ST7735 132×162 RGB565

@@ -41,6 +41,8 @@ const ws = espd.parseWifiStatus(hex("0202cd06c0a8014d00000000d094d0bed0bc0000000
 assert.deepEqual([ws.state, ws.source, ws.rssi, ws.channel, ws.ip, ws.ssid], [2, 2, -51, 6, "192.168.1.77", "Дом"]);
 const sr = espd.parseScanResult(hex("020301ba0b01d0a1d0b5d182d18c00000000000000000000000000000000000000000000000000"));
 assert.deepEqual([sr.index, sr.count, sr.flags, sr.rssi, sr.channel, sr.secure, sr.ssid], [2, 3, 1, -70, 11, true, "Сеть"]);
+// INPUT: те же 6 байт, что у host/espdisp/proto.py (x=4095, y=17, кнопка)
+assert.deepEqual(espd.parseInput(hex("ff0f11000100")), { x: 4095, y: 17, sw: true });
 // UDP-фрагменты: WsLink.sendFrame режет так же, как host/espdisp/proto.py build_udp_frame
 const uf = JSON.parse(readFileSync(new URL("./udp_frag.json", import.meta.url)));
 const sent = [];

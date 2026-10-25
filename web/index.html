@@ -58,6 +58,18 @@
   .net .devs small { color: var(--muted); }
   .net input { font: inherit; padding: 6px 8px; border-radius: 5px; border: 1px solid var(--line);
                background: var(--bg); color: var(--text); width: 220px; }
+  .joy { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 12px 20px; align-items: start; }
+  @media (max-width: 820px) { .joy { grid-template-columns: 1fr; } }
+  #joyPad { width: 160px; height: 160px; display: block; }
+  .joy .raw { font: 12px/1.6 ui-monospace, Consolas, monospace; white-space: pre; margin-top: 4px; }
+  .joy .map { display: grid; grid-template-columns: auto 190px; gap: 2px 10px; align-items: center; }
+  .joy .map select { width: 190px; }
+  .joy .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+  .joy .row label { margin: 0; gap: 6px; justify-content: flex-start; }
+  .extbox { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; margin: 6px 0; }
+  .extbox ol { margin: 6px 0; padding-left: 20px; } .extbox li { margin: 6px 0; }
+  .extbox[hidden] { display: none; }
+  #joyExt.ok { color: var(--ok); } #joyExt.warn { color: var(--warn); }
   .picker { position: fixed; inset: 0; z-index: 10; background: #000; display: flex; flex-direction: column; }
   .picker[hidden] { display: none; }
   .pbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: #15181d; color: #e6e8eb; }
@@ -136,6 +148,44 @@
   </div>
 
   <section class="panel" style="margin-top:12px">
+    <h2>Джойстик платы</h2>
+    <div class="joy">
+      <div>
+        <canvas id="joyPad" width="160" height="160"></canvas>
+        <div class="raw" id="joyRaw">нет данных</div>
+      </div>
+      <div>
+        <div class="row">
+          <span id="joyExt" class="warn">расширение: не найдено</span>
+          <label><input id="joySend" type="checkbox" checked> слать команды в расширение</label>
+          <span id="joyLast" class="hint" style="margin:0"></span>
+          <button id="extHow">Установить расширение…</button>
+        </div>
+        <div class="extbox" id="extBox" hidden>
+          <ol>
+            <li><button id="extFolder">Открыть папку расширения</button> <span class="hint" id="extPath">папка <code>extension/</code> в проекте</span></li>
+            <li><button id="extCopy">Скопировать адрес <span id="extUrl">chrome://extensions</span></button>
+              — вставьте его в новой вкладке (Chrome не даёт открыть эту страницу ссылкой).</li>
+            <li>Включите «Режим разработчика» → «Загрузить распакованное» → выберите открывшуюся папку.</li>
+            <li>Вернитесь сюда — страница сама увидит расширение (статус станет зелёным).</li>
+          </ol>
+        </div>
+        <div class="map" id="joyMap"></div>
+        <div class="row">
+          <button id="joyCenter">Центр = сейчас</button>
+          <label><input id="joyInvX" type="checkbox"> инверсия X</label>
+          <label><input id="joyInvY" type="checkbox"> инверсия Y</label>
+          <label>порог <input id="joyThr" type="range" min="25" max="85" value="50" style="width:110px"> <b id="joyThrV">50</b>%</label>
+        </div>
+        <div class="hint">Стик: GPIO1 — X, GPIO2 — Y, GPIO11 — кнопка (на GND), питание 3V3. Отпустите стик и нажмите «Центр = сейчас»,
+          если ось «уплыла». Команды получает расширение браузера из папки <code>extension/</code> (chrome://extensions →
+          режим разработчика → «Загрузить распакованное»): оно управляет самим плеером, фокус вкладки не нужен.
+          Удержание повторяет перемотку и громкость.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" style="margin-top:12px">
     <h2>Wi-Fi платы</h2>
     <div class="row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <span id="wifiState">подключите плату по USB</span>
@@ -180,6 +230,7 @@
 
 <script type="module">
 import * as espd from "./espd.js";
+import { JoyState, ACTIONS, INPUTS, INPUT_LABELS, DEFAULT_MAP } from "./joystick.js";
 
 const $ = (id) => document.getElementById(id);
 const video = $("video"), sel = $("sel"), out = $("out");
@@ -217,6 +268,7 @@ const linkLabel = () => (link?.kind === "wifi" ? `Wi-Fi ${link.name}` : "USB");
 
 async function connectLink() {
   link = target.kind === "wifi" ? new espd.WsLink(target.host, log) : new espd.SerialLink(port, log);
+  link.onInput = onJoy;
   caps = await link.connect();
   const rot = +$("rot").value;
   if (caps.rotation !== rot) caps = await link.configRotation(rot);
@@ -322,6 +374,139 @@ async function reconnect() {
   }
   return false;
 }
+
+// ---------- джойстик ----------
+// Плата шлёт INPUT (сырой АЦП + кнопка). Здесь: калибровка, направления, раскладка и отправка команд
+// расширению браузера (extension/) через window.postMessage -> bridge.js -> background.js -> плеер во вкладке.
+
+const joy = new JoyState();
+const joyCtx = $("joyPad").getContext("2d");
+let joyMap = { ...DEFAULT_MAP };
+let joyRaw = null, joyAt = 0, joyCentered = false, extSeenAt = -1e9, extVersion = "";
+let joyNx = 0, joyNy = 0;
+
+function joySave() {
+  store.set("espdisp.joy2", JSON.stringify({ map: joyMap, center: joyCentered ? joy.center : null, invX: joy.invX,
+    invY: joy.invY, thr: Math.round(joy.enter * 100), send: $("joySend").checked }));
+}
+try {
+  const s = JSON.parse(store.get("espdisp.joy2") || "null");
+  if (s) {
+    joyMap = { ...DEFAULT_MAP, ...s.map };
+    if (s.center) { joy.center = s.center; joyCentered = true; }
+    joy.invX = !!s.invX; joy.invY = !!s.invY;
+    if (s.thr) { joy.enter = s.thr / 100; joy.leave = joy.enter * 0.7; }
+    $("joySend").checked = s.send !== false;
+  }
+} catch {}
+$("joyInvX").checked = joy.invX; $("joyInvY").checked = joy.invY;
+$("joyThr").value = Math.round(joy.enter * 100); $("joyThrV").textContent = Math.round(joy.enter * 100);
+
+for (const name of INPUTS) {
+  const lab = document.createElement("span"), pick = document.createElement("select");
+  lab.textContent = INPUT_LABELS[name];
+  for (const [id, a] of Object.entries(ACTIONS)) pick.add(new Option(a.label, id));
+  pick.value = joyMap[name];
+  pick.onchange = () => { joyMap[name] = pick.value; joySave(); };
+  $("joyMap").append(lab, pick);
+}
+$("joyCenter").onclick = () => {
+  if (!joyRaw) { log("джойстик: данных нет — плата подключена и стик подсоединён?"); return; }
+  joy.center = { x: joyRaw.x, y: joyRaw.y }; joyCentered = true; joySave(); drawJoy(0, 0);
+  log(`джойстик: центр ${joyRaw.x}, ${joyRaw.y}`);
+};
+$("joyInvX").onchange = (e) => { joy.invX = e.target.checked; joySave(); };
+$("joyInvY").onchange = (e) => { joy.invY = e.target.checked; joySave(); };
+$("joyThr").oninput = (e) => {
+  joy.enter = e.target.value / 100; joy.leave = joy.enter * 0.7; $("joyThrV").textContent = e.target.value; joySave(); drawJoy();
+};
+$("joySend").onchange = joySave;
+
+function drawJoy(nx = joyNx, ny = joyNy) {
+  joyNx = nx; joyNy = ny;
+  const c = joyCtx, R = 70, cx = 80, cy = 80;
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue("--line"), accent = css.getPropertyValue("--accent"), muted = css.getPropertyValue("--muted");
+  c.clearRect(0, 0, 160, 160);
+  c.lineWidth = 1.5; c.strokeStyle = line;
+  c.beginPath(); c.arc(cx, cy, R, 0, 7); c.stroke();
+  c.beginPath(); c.moveTo(cx - R, cy); c.lineTo(cx + R, cy); c.moveTo(cx, cy - R); c.lineTo(cx, cy + R); c.stroke();
+  c.setLineDash([4, 4]); c.strokeStyle = muted;
+  c.beginPath(); c.arc(cx, cy, R * joy.enter, 0, 7); c.stroke();  // порог срабатывания
+  c.setLineDash([]);
+  // включённое направление — подсветка сектора
+  const ang = { right: 0, down: 1, left: 2, up: 3 }[joy.dir];
+  if (ang !== undefined) {
+    c.fillStyle = accent; c.globalAlpha = 0.25;
+    c.beginPath(); c.moveTo(cx, cy); c.arc(cx, cy, R, (ang - 0.5) * Math.PI / 2, (ang + 0.5) * Math.PI / 2); c.closePath(); c.fill();
+    c.globalAlpha = 1;
+  }
+  c.fillStyle = joy.sw ? "#e3a341" : accent;
+  c.beginPath(); c.arc(cx + nx * R, cy + ny * R, joy.sw ? 9 : 6, 0, 7); c.fill();
+}
+drawJoy();
+
+// установка расширения: страница не может поставить его сама, поэтому — открыть папку и подсказать шаги
+const isEdge = /Edg\//.test(navigator.userAgent);
+$("extUrl").textContent = isEdge ? "edge://extensions" : "chrome://extensions";
+$("extHow").onclick = () => { $("extBox").hidden = !$("extBox").hidden; };
+$("extCopy").onclick = async () => {
+  const url = $("extUrl").textContent;
+  try { await navigator.clipboard.writeText(url); $("extCopy").firstChild.textContent = "Скопировано: "; }
+  catch { log(`скопируйте вручную: ${url}`); }
+};
+$("extFolder").onclick = async () => {
+  try {
+    const r = await fetch("/api/open-extension-folder", { method: "POST" });
+    if (!r.ok) throw new Error(r.status === 404 || r.status === 501 ? "сервер не знает эту команду: перезапустите start_web.py (или страница открыта не через него)" : `ответ ${r.status}`);
+    $("extPath").textContent = (await r.json()).path;
+  } catch (e) {
+    $("extPath").textContent = `не удалось открыть (${e.message}) — это папка extension/ в проекте`;
+  }
+};
+
+function extSend(action, value) {
+  if (!$("joySend").checked) return;
+  window.postMessage({ source: "espd-page", type: "cmd", action, value }, location.origin);
+}
+window.addEventListener("message", (e) => {
+  if (e.source !== window || e.data?.source !== "espd-ext") return;
+  const m = e.data;
+  if (m.type === "hello") { extSeenAt = performance.now(); extVersion = m.version; }
+  else if (m.type === "result") {
+    $("joyLast").textContent = m.ok ? `→ ${m.title || "плеер"}`
+      : m.error === "reload" ? "расширение перезагружено — обновите страницу" : `нет подходящей вкладки (проверено: ${m.tried ?? 0})`;
+  }
+});
+
+function onJoy(input) {
+  const now = performance.now();
+  joyRaw = input; joyAt = now;
+  if (!joyCentered) { joy.center = { x: input.x, y: input.y }; joyCentered = true; joySave(); log(`джойстик: центр ${input.x}, ${input.y}`); }
+  const r = joy.update(input, now);
+  for (const name of r.fire) {
+    const a = ACTIONS[joyMap[name]];
+    if (a?.cmd) { extSend(a.cmd.action, a.cmd.value); $("joyLast").textContent = `${INPUT_LABELS[name]}: ${a.label}`; }
+  }
+  $("joyRaw").textContent = `x ${String(input.x).padStart(4)}  y ${String(input.y).padStart(4)}  кнопка ${input.sw ? "ВКЛ" : "—"}\n` +
+    `отклонение ${r.nx.toFixed(2).padStart(5)} ${r.ny.toFixed(2).padStart(5)}  ${r.dir ?? "—"}`;
+  drawJoy(r.nx, r.ny);
+}
+
+// связь с расширением и «нет данных» — медленные таймеры: в фоне Chrome всё равно даст раз в секунду
+const pingExt = () => window.postMessage({ source: "espd-page", type: "ping" }, location.origin);
+setInterval(() => {
+  pingExt();
+  const ext = $("joyExt"), live = performance.now() - extSeenAt < 8000;
+  ext.textContent = live ? `расширение: подключено (v${extVersion})` : "расширение: не найдено";
+  ext.className = live ? "ok" : "warn";
+  $("extHow").hidden = live;
+  if (live) $("extBox").hidden = true;
+  if (joyRaw && performance.now() - joyAt > 1500) {
+    $("joyRaw").textContent = "нет данных (плата отключена или прошивка без джойстика)"; joyRaw = null; drawJoy(0, 0);
+  }
+}, 1000);
+pingExt();
 
 // ---------- источник ----------
 

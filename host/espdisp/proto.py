@@ -14,6 +14,8 @@ VERSION = 1
 HELLO, CAPS, FRAME, ACK, STATS, CONFIG, PING, PONG = range(1, 9)
 # Настройка Wi-Fi платы — только по USB
 WIFI_SET, WIFI_STATUS, WIFI_GET, WIFI_SCAN, WIFI_SCAN_RESULT = range(9, 14)
+INPUT = 14  # ESP -> ПК: джойстик
+BTN_SW = 1
 WIFI_FORGET = 1  # флаг WIFI_SET: стереть сеть из NVS
 WIFI_OFF, WIFI_CONNECTING, WIFI_CONNECTED, WIFI_NO_AP, WIFI_AUTH_FAIL, WIFI_DISCONNECTED = range(6)
 WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
@@ -27,11 +29,13 @@ HDR = struct.Struct("<2sBBHBBBBBBBBH")  # 16 байт
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 ACK_FMT = struct.Struct("<HBBI")
 STATS_FMT = struct.Struct("<IIIIIIIHH")
+INPUT_FMT = struct.Struct("<HHBx")
 WIFI_SET_FMT = struct.Struct("<B33s65s")
 WIFI_STATUS_FMT = struct.Struct("<BBbB4sB3x33s")
 WIFI_SCAN_FMT = struct.Struct("<BBBbBB33s")
 
 assert HDR.size == 16
+assert INPUT_FMT.size == 6
 assert (WIFI_SET_FMT.size, WIFI_STATUS_FMT.size, WIFI_SCAN_FMT.size) == (99, 45, 39)  # = static_assert в proto.h
 
 
@@ -207,6 +211,11 @@ def parse_ack(p: Packet) -> Ack:
 def parse_stats(p: Packet) -> Stats:
     up, shown, drop, crc, frm, rxb, heap, fps, udp_lost = STATS_FMT.unpack(p.payload[: STATS_FMT.size])
     return Stats(up, shown, drop, crc, frm, rxb, heap, fps / 100, udp_lost)
+
+
+def parse_input(p: Packet):
+    """INPUT -> (x, y, buttons): сырые отсчёты АЦП 0..4095 и битовая маска кнопок."""
+    return INPUT_FMT.unpack(p.payload[: INPUT_FMT.size])
 
 
 def _cstr(b: bytes) -> str:

@@ -4,6 +4,7 @@
 export const HELLO = 1, CAPS = 2, FRAME = 3, ACK = 4, STATS = 5, CONFIG = 6, PING = 7, PONG = 8;
 // Настройка Wi-Fi платы — только по USB
 export const WIFI_SET = 9, WIFI_STATUS = 10, WIFI_GET = 11, WIFI_SCAN = 12, WIFI_SCAN_RESULT = 13;
+export const INPUT = 14, BTN_SW = 1;  // ESP -> ПК: джойстик
 export const WIFI_FORGET = 1, SCAN_LAST = 1, SCAN_EMPTY = 2;
 export const WIFI_OFF = 0, WIFI_CONNECTING = 1, WIFI_CONNECTED = 2, WIFI_NO_AP = 3, WIFI_AUTH_FAIL = 4, WIFI_DISCONNECTED = 5;
 export const WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
@@ -115,6 +116,12 @@ export function parseStats(p) {
     uptimeMs: u(0), framesShown: u(1), framesDropped: u(2), crcErrors: u(3), framingErrors: u(4),
     rxBytes: u(5), freeHeap: u(6), fps: d.getUint16(28, true) / 100, udpLost: d.getUint16(30, true),
   };
+}
+
+/** INPUT: x u16, y u16 (сырой АЦП 0..4095), buttons u8, reserved u8 = 6 Б (EspdInput в include/proto.h). */
+export function parseInput(p) {
+  const d = view(p);
+  return { x: d.getUint16(0, true), y: d.getUint16(2, true), sw: !!(d.getUint8(4) & BTN_SW) };
 }
 
 /** WIFI_SET: flags u8, ssid[33], password[65] = 99 Б (EspdWifiSet в include/proto.h). */
@@ -274,6 +281,9 @@ class BaseLink {
       this._scanSink?.(parseScanResult(pkt.payload));
     } else if (pkt.type === STATS) {
       this.stats = parseStats(pkt.payload);
+    } else if (pkt.type === INPUT && pkt.payload.length >= 6) {
+      this.input = parseInput(pkt.payload);
+      this.onInput?.(this.input);
     }
   }
 }

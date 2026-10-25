@@ -11,5 +11,10 @@
 #define PIN_TFT_RST   3
 // BL не подключён: подсветка модуля запитана внутри
 
+// --- Джойстик (резистивный, 2 оси + кнопка; питание 3V3, не 5 В) ---
+#define PIN_JOY_X     1   // ADC1_CH1
+#define PIN_JOY_Y     2   // ADC1_CH2
+#define PIN_JOY_SW    11  // кнопка на GND, внутренняя подтяжка
+
 // --- Плата ---
 #define PIN_RGB_LED   8   // WS2812, strapping

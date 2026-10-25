@@ -34,6 +34,7 @@ import webbrowser
 import zlib
 
 WEB_DIR = pathlib.Path(__file__).resolve().parent / "web"
+EXT_DIR = pathlib.Path(__file__).resolve().parent / "extension"  # расширение браузера для джойстика
 UDP_PORT = 5005  # = ESPD_UDP_PORT в include/proto.h
 HOSTNAME = "espdisp.local"
 
@@ -222,6 +223,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if url.path == "/ws":
             return self._bridge(urllib.parse.parse_qs(url.query))
         return super().do_GET()
+
+    def do_POST(self):
+        # Открыть папку расширения в проводнике — чтобы выбрать её в chrome://extensions («Загрузить распакованное»).
+        # Только от нашей страницы: чужой сайт не должен открывать окна на компьютере.
+        if urllib.parse.urlsplit(self.path).path != "/api/open-extension-folder":
+            return self.send_error(404)
+        if not self._origin_ok():
+            return self.send_error(403, "Forbidden")
+        try:
+            if sys.platform == "win32":
+                os.startfile(EXT_DIR)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(EXT_DIR)])
+        except OSError as e:
+            return self._json(500, {"error": str(e), "path": str(EXT_DIR)})
+        self._json(200, {"path": str(EXT_DIR)})
 
     def _bridge(self, q):
         if not self._origin_ok() or self.headers.get("Upgrade", "").lower() != "websocket":
