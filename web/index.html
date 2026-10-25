@@ -44,6 +44,15 @@
   .stats { font: 12px/1.6 ui-monospace, Consolas, monospace; white-space: pre-wrap; margin-top: 8px; }
   .status { font-weight: 600; }
   .status.ok { color: var(--ok); } .status.warn { color: var(--warn); } .status.err { color: var(--err); }
+  .picker { position: fixed; inset: 0; z-index: 10; background: #000; display: flex; flex-direction: column; }
+  .picker[hidden] { display: none; }
+  .pbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: #15181d; color: #e6e8eb; }
+  .pbar .grow { flex: 1; }
+  .pbar b { font-variant-numeric: tabular-nums; }
+  .pbar button { background: #23272e; color: #e6e8eb; border-color: #3a404a; }
+  .pbar button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #pcv { flex: 1; min-height: 0; width: 100%; cursor: crosshair; touch-action: none; outline: none; }
+  .phint { color: #9aa1ab; font-size: 12px; padding: 6px 12px 10px; background: #15181d; }
   #log { font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 140px; overflow: auto;
          color: var(--muted); white-space: pre-wrap; margin: 0; }
 </style>
@@ -55,7 +64,9 @@
 
   <div class="bar">
     <button id="btnPort" class="primary">1. Подключить плату</button>
-    <button id="btnSrc">2. Выбрать источник</button>
+    <button id="btnSrc">2. Вкладка, окно или экран</button>
+    <button id="btnPart">2. Часть экрана</button>
+    <button id="btnArea" disabled>Выделить область…</button>
     <button id="btnRun" disabled>Старт</button>
     <span id="status" class="status">не подключено</span>
   </div>
@@ -64,11 +75,12 @@
     <section class="panel">
       <h2>Источник</h2>
       <div class="src" id="srcBox">
-        <div class="empty" id="srcEmpty">Нажмите «Выбрать источник» и укажите вкладку, окно или экран</div>
+        <div class="empty" id="srcEmpty">«Вкладка, окно или экран» — трансляция целиком;<br>«Часть экрана» — выбрать экран и выделить на нём область</div>
         <video id="video" muted playsinline hidden></video>
         <canvas id="sel" hidden></canvas>
       </div>
-      <div class="hint">Тяните мышью по картинке — область трансляции (пропорции дисплея, Shift — свободно). Двойной щелчок — сброс.</div>
+      <div class="hint">Тяните мышью по картинке — область; размер кратен экрану платы (×1, ×2 …), Shift — свободная рамка.
+        Внутри рамки — переместить, колесо — масштаб, двойной щелчок — весь кадр.</div>
     </section>
 
     <section class="panel">
@@ -100,6 +112,20 @@
     <pre id="log"></pre>
   </section>
 </main>
+
+<div class="picker" id="picker" hidden>
+  <div class="pbar">
+    <span>Область: <b id="pinfo">весь кадр</b></span>
+    <span class="grow"></span>
+    <button id="pFull">Весь кадр</button>
+    <button id="pCancel">Отмена</button>
+    <button id="pOk" class="primary">Готово</button>
+  </div>
+  <canvas id="pcv"></canvas>
+  <div class="phint">Тяните — новая рамка, её размер кратен экрану платы (×1 — пиксель в пиксель, ×2, ×3 …: уменьшение без потери чёткости).
+    Внутри рамки — переместить · колесо или +/− — крупнее/мельче · стрелки — сдвиг на 1 px (Shift — на 10) ·
+    Shift при выделении — свободная рамка · Enter — готово · Esc — отмена</div>
+</div>
 
 <script type="module">
 import * as espd from "./espd.js";
@@ -174,12 +200,17 @@ async function reconnect() {
 
 // ---------- источник ----------
 
-$("btnSrc").onclick = async () => {
+$("btnSrc").onclick = () => openSource("browser", false);
+$("btnPart").onclick = () => openSource("monitor", true);
+$("btnArea").onclick = () => openPicker();
+
+async function openSource(surface, pick) {
   try {
     stream?.getTracks().forEach((t) => t.stop());
     stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 30, max: 60 }, displaySurface: "browser" },
+      video: { frameRate: { ideal: 30, max: 60 }, displaySurface: surface },
       audio: false, preferCurrentTab: false, selfBrowserSurface: "exclude", surfaceSwitching: "include",
+      monitorTypeSurfaces: "include",
     });
     video.srcObject = stream;
     await video.play();
@@ -188,14 +219,18 @@ $("btnSrc").onclick = async () => {
     region = null;
     const track = stream.getVideoTracks()[0];
     log(`источник: ${track.label || "без имени"} ${video.videoWidth}×${video.videoHeight}`);
-    track.onended = () => { log("источник остановлен"); stop(); video.hidden = sel.hidden = true; $("srcEmpty").hidden = false; stream = null; updateButtons(); };
+    track.onended = () => {
+      log("источник остановлен"); stop(); closePicker(false);
+      video.hidden = sel.hidden = true; $("srcEmpty").hidden = false; stream = null; updateButtons();
+    };
     watchFrames(track);
     requestAnimationFrame(drawSel);
     updateButtons();
+    if (pick) openPicker();
   } catch (e) {
     log(`захват: ${e.message}`);
   }
-};
+}
 
 // Кадры берём прямо из трека (MediaStreamTrackProcessor, Chrome/Edge): не зависят от отрисовки страницы.
 // <video> и requestVideoFrameCallback в фоновой/свёрнутой вкладке обновляются ~1 раз в секунду.
@@ -210,6 +245,7 @@ async function watchFrames(track) {
       if (done) break;
       if (latest && (latest.displayWidth !== value.displayWidth || latest.displayHeight !== value.displayHeight)) {
         region = null; requestAnimationFrame(drawSel);  // сменили вкладку/размер окна — область уже не та
+        log(`размер источника: ${value.displayWidth}×${value.displayHeight}, область сброшена`);
       }
       latest?.close();  // держим только последний: захват ограничен пулом буферов
       latest = value;
@@ -225,13 +261,106 @@ async function watchFrames(track) {
 const srcSize = () => (latest ? { w: latest.displayWidth, h: latest.displayHeight } : { w: video.videoWidth, h: video.videoHeight });
 
 // ---------- выбор области ----------
+// Рамка в пикселях источника {x, y, w, h, k}. k — целая кратность экрану платы (w = k·W, h = k·H):
+// уменьшение ровно в k раз даёт самую чёткую картинку (×1 — пиксель в пиксель). k = 0 — свободная рамка (Shift).
 
-let drag = null;
-const aspect = () => (caps ? caps.width / caps.height : 160 / 128);
+const dispW = () => (caps ? caps.width : 160), dispH = () => (caps ? caps.height : 128);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const maxK = () => { const sz = srcSize(); return Math.floor(Math.min(sz.w / dispW(), sz.h / dispH())); };
+const inRect = (r, p) => r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+
+function placeK(cx, cy, k) {
+  // рамка кратности k с центром (cx, cy), прижатая к границам источника
+  const sz = srcSize(), w = k * dispW(), h = k * dispH();
+  return { x: Math.round(clamp(cx - w / 2, 0, sz.w - w)), y: Math.round(clamp(cy - h / 2, 0, sz.h - h)), w, h, k };
+}
+
+function rectFromDrag(x0, y0, x1, y1, free) {
+  const sz = srcSize();
+  x1 = clamp(x1, 0, sz.w); y1 = clamp(y1, 0, sz.h);
+  const dx = x1 - x0, dy = y1 - y0;
+  if (free || maxK() < 1) {
+    const x = Math.min(x0, x1), y = Math.min(y0, y1), w = Math.abs(dx), h = Math.abs(dy);
+    return w >= 8 && h >= 8 ? { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h), k: 0 } : null;
+  }
+  const k = clamp(Math.round(Math.max(Math.abs(dx) / dispW(), Math.abs(dy) / dispH())), 1, maxK());
+  const w = k * dispW(), h = k * dispH();
+  const x = dx >= 0 ? x0 : x0 - w, y = dy >= 0 ? y0 : y0 - h;
+  return { x: Math.round(clamp(x, 0, sz.w - w)), y: Math.round(clamp(y, 0, sz.h - h)), w, h, k };
+}
+
+function moveRect(r, ddx, ddy) {
+  const sz = srcSize();
+  return { ...r, x: Math.round(clamp(r.x + ddx, 0, sz.w - r.w)), y: Math.round(clamp(r.y + ddy, 0, sz.h - r.h)) };
+}
+
+function zoomRect(r, dir) {
+  if (maxK() < 1) return r;  // источник меньше экрана платы — кратных рамок нет
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  const k = r.k ? r.k + dir : Math.round(r.w / dispW());  // свободную рамку — к ближайшей кратной
+  return placeK(cx, cy, clamp(k, 1, maxK()));
+}
+
+/** Плату повернули: кратная рамка перестраивается под новые W×H с тем же центром. */
+function adaptRegion() {
+  if (!region?.k || maxK() < 1) { region = null; return; }
+  region = placeK(region.x + region.w / 2, region.y + region.h / 2, Math.min(region.k, maxK()));
+}
+
+function describe(r) {
+  if (!r) return "весь кадр";
+  return r.k ? `${r.w}×${r.h} @ ${r.x},${r.y} → ${dispW()}×${dispH()} (×${r.k}${r.k === 1 ? ", 1:1" : ""})`
+             : `${r.w}×${r.h} @ ${r.x},${r.y} (свободная, режим «${$("mode").value}»)`;
+}
+
+/** Рамка поверх картинки: затемнение вокруг, контур, подпись. s — масштаб источник → canvas, (ox, oy) — смещение. */
+function paintRect(c, r, s, ox, oy, cw, ch, font = 13) {
+  if (!r) return;
+  const x = ox + r.x * s, y = oy + r.y * s, w = r.w * s, h = r.h * s;
+  c.fillStyle = "rgba(0,0,0,.55)";
+  c.fillRect(0, 0, cw, y); c.fillRect(0, y + h, cw, ch - y - h);
+  c.fillRect(0, y, x, h); c.fillRect(x + w, y, cw - x - w, h);
+  c.strokeStyle = r.k ? "#3fb950" : "#e3a341"; c.lineWidth = 2; c.strokeRect(x + 1, y + 1, w - 2, h - 2);
+  const label = r.k ? `${r.w}×${r.h}  ×${r.k}` : `${r.w}×${r.h}`;
+  c.font = `600 ${font}px system-ui`;
+  const tw = c.measureText(label).width + 10, th = font + 6;
+  const ly = y + h + th + 4 > ch ? y - th - 4 : y + h + 4;
+  c.fillStyle = "rgba(0,0,0,.7)"; c.fillRect(x, ly, tw, th);
+  c.fillStyle = "#fff"; c.fillText(label, x + 5, ly + font);
+}
+
+/** Мышь/колесо на canvas: новая рамка, перемещение, масштаб. toSrc(e) -> {x, y} в пикселях источника. */
+function attachSelector(cv, toSrc, get, set) {
+  let drag = null;
+  const pt = (e) => { const p = toSrc(e); return Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null; };
+  cv.addEventListener("pointerdown", (e) => {
+    const p = pt(e), r = get();
+    if (!p) return;
+    drag = inRect(r, p) ? { move: true, p, r } : { move: false, p };
+    cv.setPointerCapture(e.pointerId);
+  });
+  cv.addEventListener("pointermove", (e) => {
+    const p = pt(e);
+    if (!p) return;
+    if (!drag) { cv.style.cursor = inRect(get(), p) ? "move" : "crosshair"; return; }
+    const nr = drag.move ? moveRect(drag.r, p.x - drag.p.x, p.y - drag.p.y)
+                         : rectFromDrag(drag.p.x, drag.p.y, p.x, p.y, e.shiftKey);
+    if (nr) set(nr);
+  });
+  cv.addEventListener("pointerup", () => { drag = null; });
+  cv.addEventListener("wheel", (e) => {
+    const r = get();
+    if (!r) return;
+    e.preventDefault();
+    set(zoomRect(r, e.deltaY < 0 ? 1 : -1));
+  }, { passive: false });
+}
+
+// --- маленькое превью на странице ---
 
 function selScale() {
   const r = video.getBoundingClientRect();
-  return { r, k: srcSize().w / r.width };
+  return { r, k: r.width ? srcSize().w / r.width : NaN };
 }
 
 function drawSel() {
@@ -242,41 +371,80 @@ function drawSel() {
   sel.width = r.width; sel.height = r.height;
   const c = sel.getContext("2d");
   c.clearRect(0, 0, sel.width, sel.height);
-  if (!region) return;
-  const k = srcSize().w / r.width;
-  const x = region.x / k, y = region.y / k, w = region.w / k, h = region.h / k;
-  c.fillStyle = "rgba(0,0,0,.55)";
-  c.fillRect(0, 0, sel.width, sel.height);
-  c.clearRect(x, y, w, h);
-  c.strokeStyle = "#3fb950"; c.lineWidth = 2; c.strokeRect(x + 1, y + 1, w - 2, h - 2);
-  c.fillStyle = "#fff"; c.font = "12px system-ui";
-  c.fillText(`${region.w}×${region.h}`, x + 4, y + 14);
+  paintRect(c, region, r.width / Math.max(1, srcSize().w), 0, 0, sel.width, sel.height, 12);
 }
 new ResizeObserver(drawSel).observe($("srcBox"));
-video.addEventListener("resize", () => { region = null; drawSel(); });  // смена вкладки/размера окна
 
-sel.addEventListener("pointerdown", (e) => {
-  const { k } = selScale();
-  drag = { x0: e.offsetX * k, y0: e.offsetY * k };
-  sel.setPointerCapture(e.pointerId);
-});
-sel.addEventListener("pointermove", (e) => {
-  if (!drag) return;
-  const { k } = selScale();
-  let w = e.offsetX * k - drag.x0, h = e.offsetY * k - drag.y0;
-  if (!e.shiftKey) {  // держим пропорции дисплея
-    if (Math.abs(w) / aspect() > Math.abs(h)) h = Math.sign(h || 1) * Math.abs(w) / aspect();
-    else w = Math.sign(w || 1) * Math.abs(h) * aspect();
-  }
-  const x = Math.max(0, Math.min(drag.x0, drag.x0 + w)), y = Math.max(0, Math.min(drag.y0, drag.y0 + h));
-  const sz = srcSize();
-  const rw = Math.min(Math.abs(w), sz.w - x), rh = Math.min(Math.abs(h), sz.h - y);
-  if (rw >= 8 && rh >= 8) region = { x: Math.round(x), y: Math.round(y), w: Math.round(rw), h: Math.round(rh) };
+let regionLogT = null;
+function setRegion(r) {
+  region = r;
   newFrame = true;
   drawSel();
+  clearTimeout(regionLogT);
+  regionLogT = setTimeout(() => log(`область: ${describe(region)}`), 400);  // в журнал — когда рамку отпустили
+}
+attachSelector(sel, (e) => { const { k } = selScale(); return { x: e.offsetX * k, y: e.offsetY * k }; }, () => region, setRegion);
+sel.addEventListener("dblclick", () => setRegion(null));
+
+// --- полноэкранный выбор области («Часть экрана», «Выделить область…») ---
+
+const picker = $("picker"), pcv = $("pcv");
+let pRegion = null, pView = { s: 0, ox: 0, oy: 0, dpr: 1 }, pRaf = 0;  // s = 0 — ещё не нарисовано: мышь игнорируется
+
+function openPicker() {
+  if (!stream) return;
+  // по умолчанию — рамка ×4 по центру (640×512 на экране платы 160×128)
+  const sz = srcSize();
+  pRegion = region ? { ...region } : (maxK() >= 1 ? placeK(sz.w / 2, sz.h / 2, Math.min(4, maxK())) : null);
+  picker.hidden = false;
+  pcv.focus();
+  const loop = () => { paintPicker(); pRaf = requestAnimationFrame(loop); };
+  loop();
+}
+
+function closePicker(apply) {
+  if (picker.hidden) return;
+  cancelAnimationFrame(pRaf);
+  picker.hidden = true;
+  if (apply) setRegion(pRegion);
+}
+
+function paintPicker() {
+  const dpr = devicePixelRatio || 1;
+  const cw = Math.round(pcv.clientWidth * dpr), ch = Math.round(pcv.clientHeight * dpr);
+  if (pcv.width !== cw || pcv.height !== ch) { pcv.width = cw; pcv.height = ch; }
+  const c = pcv.getContext("2d");
+  const sz = srcSize();
+  if (!sz.w || !sz.h || !cw || !ch) return;  // ещё нет кадра или окно нулевого размера — pView не трогаем
+  const s = Math.min(cw / sz.w, ch / sz.h), ox = (cw - sz.w * s) / 2, oy = (ch - sz.h * s) / 2;
+  pView = { s, ox, oy, dpr };
+  c.fillStyle = "#000"; c.fillRect(0, 0, cw, ch);
+  c.imageSmoothingQuality = "high";
+  try { c.drawImage(latest || video, ox, oy, sz.w * s, sz.h * s); } catch {}
+  paintRect(c, pRegion, s, ox, oy, cw, ch, Math.round(14 * dpr));
+  $("pinfo").textContent = describe(pRegion);
+}
+
+attachSelector(pcv, (e) => ({ x: (e.offsetX * pView.dpr - pView.ox) / pView.s, y: (e.offsetY * pView.dpr - pView.oy) / pView.s }),
+               () => pRegion, (r) => { pRegion = r; });
+pcv.tabIndex = 0;
+pcv.addEventListener("dblclick", () => { pRegion = null; });
+$("pOk").onclick = () => closePicker(true);
+$("pCancel").onclick = () => closePicker(false);
+$("pFull").onclick = () => { pRegion = null; closePicker(true); };
+document.addEventListener("keydown", (e) => {
+  if (picker.hidden) return;
+  if (e.key === "Enter") { e.preventDefault(); closePicker(true); }
+  else if (e.key === "Escape") { e.preventDefault(); closePicker(false); }
+  else if (pRegion && e.key.startsWith("Arrow")) {
+    e.preventDefault();
+    const d = e.shiftKey ? 10 : 1;
+    const [dx, dy] = { ArrowLeft: [-d, 0], ArrowRight: [d, 0], ArrowUp: [0, -d], ArrowDown: [0, d] }[e.key];
+    pRegion = moveRect(pRegion, dx, dy);
+  } else if (pRegion && ["+", "=", "-"].includes(e.key)) {
+    pRegion = zoomRect(pRegion, e.key === "-" ? -1 : 1);
+  }
 });
-sel.addEventListener("pointerup", () => { if (drag && region) log(`область: ${region.w}×${region.h} @ ${region.x},${region.y}`); drag = null; });
-sel.addEventListener("dblclick", () => { region = null; newFrame = true; drawSel(); log("область: весь кадр"); });
 
 // ---------- подготовка кадра ----------
 
@@ -284,7 +452,9 @@ sel.addEventListener("dblclick", () => { region = null; newFrame = true; drawSel
 const stepCanvases = [];
 function downscale(srcEl, sx, sy, sw, sh, dw, dh) {
   let src = srcEl, x = sx, y = sy, w = sw, h = sh, i = 0;
-  while (w > dw * 2 && h > dh * 2) {
+  // Кратную рамку (×3, ×6 …) не ломаем на дробный последний шаг (480→240→160 = 1.5×): ×3 и меньше — одним шагом
+  const exact = () => w % dw === 0 && h % dh === 0 && w / dw === h / dh && w / dw <= 3;
+  while (w > dw * 2 && h > dh * 2 && !exact()) {
     const nw = Math.max(dw, Math.floor(w / 2)), nh = Math.max(dh, Math.floor(h / 2));
     const c = (stepCanvases[i] ||= new OffscreenCanvas(nw, nh));
     if (c.width !== nw || c.height !== nh) { c.width = nw; c.height = nh; }
@@ -355,6 +525,7 @@ function encodeJpeg(q) {
 $("btnRun").onclick = () => (running ? stop() : start());
 function updateButtons() {
   $("btnRun").disabled = !(link && stream);
+  $("btnArea").disabled = !stream;
   $("btnRun").textContent = running ? "Стоп" : "Старт";
   $("btnRun").className = running ? "" : "primary";
 }
@@ -424,6 +595,7 @@ function report(dt, acc, capT) {
     `отправлено ${(acc.sent * 1000 / dt).toFixed(1)} fps, ${(acc.bytes / dt * 1000 / 1024).toFixed(0)} КБ/с, q${quality}\n` +
     `ACK ${ackFps.toFixed(1)} fps, сброшено ${acks.length - ok.length}, канал занят ${(busy * 100).toFixed(0)}%\n` +
     `задержка ~${avg(e2e).toFixed(0)} мс (до ACK), декод ${avg(ok.map((a) => a.ack.decodeUs / 1000)).toFixed(1)} мс\n` +
+    `область: ${describe(region)}\n` +
     `масштаб ${(acc.render / k).toFixed(1)} мс, JPEG ${(acc.enc / k).toFixed(1)} мс (в Worker ${(acc.encW / k).toFixed(1)}), отправка ${(acc.send / k).toFixed(1)} мс, без изменений ${acc.idle}\n` +
     (s ? `плата: ${s.fps.toFixed(1)} fps, CRC ${s.crcErrors}, heap ${(s.freeHeap / 1024).toFixed(0)} КБ` : "");
   setStatus(running ? `идёт: ${ackFps.toFixed(0)} fps` : `плата: ${caps.width}×${caps.height}`, "ok");
@@ -439,7 +611,9 @@ $("rot").onchange = async () => {
   if (!link?.alive) return;
   caps = await link.configRotation(+$("rot").value);
   out.width = caps.width; out.height = caps.height;
-  region = null; drawSel();
+  if (region?.k) adaptRegion(); else region = null;  // кратная рамка перестраивается под новый W×H
+  newFrame = true; drawSel();
+  if (region) log(`область: ${describe(region)}`);
   log(`поворот ${caps.rotation}: ${caps.width}×${caps.height}`);
 };
 $("mode").onchange = () => { newFrame = true; };
