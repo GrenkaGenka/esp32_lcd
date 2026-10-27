@@ -732,16 +732,22 @@ static void applyRotation(int rot) {
   sendCaps(s_configRoute);
 }
 
+// Поворот из CONFIG — и в паузе, и перед каждым кадром: при упоре в декод (ESP32 + 480x320) очередь
+// кадров не пустеет, и поворот, применяемый только в паузе, не срабатывал до остановки потока
+static bool applyPendingRotation() {
+  int rot = s_pendingRotation;
+  if (rot < 0) return false;
+  s_pendingRotation = -1;
+  applyRotation(rot);
+  return true;
+}
+
 static void renderTask(void *) {
   uint32_t lastFrameMs = 0;
   for (;;) {
     uint8_t idx;
     if (xQueueReceive(s_readyQ, &idx, pdMS_TO_TICKS(100)) != pdTRUE) {
-      int rot = s_pendingRotation;
-      if (rot >= 0) {
-        s_pendingRotation = -1;
-        applyRotation(rot);
-      }
+      applyPendingRotation();
 #if HAVE_WIFI
       // Нет потока 2 с — показать заставку с актуальным адресом
       if (s_netChanged && millis() - lastFrameMs > 2000) {
@@ -760,6 +766,15 @@ static void renderTask(void *) {
       idx = newer;
     }
     const EspdHdr *h = hdrOf(idx);
+    // Кадр, закодированный под прежний поворот (поворот мог примениться и в паузе), не помещается
+    // в экран — сброс, а не ошибка декода
+    applyPendingRotation();
+    if (h->x + h->w > s_W || h->y + h->h > s_H) {
+      s_cnt.dropped++;
+      sendAck(s_bufRoute[idx], h->frame_id, ESPD_ACK_DROPPED, 0);
+      releaseBuffer(idx);
+      continue;
+    }
     int64_t t0 = esp_timer_get_time();
     bool ok = renderFrame(h, s_bufs[idx] + sizeof(EspdHdr));
     uint32_t us = (uint32_t)(esp_timer_get_time() - t0);

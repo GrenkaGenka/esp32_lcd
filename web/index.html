@@ -114,7 +114,7 @@
 
     <section class="panel">
       <h2>Дисплей</h2>
-      <canvas id="out" width="160" height="128"></canvas>
+      <canvas id="out" width="320" height="240"></canvas>
       <label>Режим
         <select id="mode">
           <option value="fit">fit — вписать с полями</option>
@@ -123,9 +123,9 @@
         </select></label>
       <label>Поворот
         <select id="rot">
-          <option value="1">ландшафт 160×128</option>
+          <option value="1">ландшафт</option>
           <option value="3">ландшафт 180°</option>
-          <option value="0">портрет 128×160</option>
+          <option value="0">портрет</option>
           <option value="2">портрет 180°</option>
         </select></label>
       <label>Кадров/с <input id="fps" type="number" min="1" max="60" value="30"></label>
@@ -215,12 +215,34 @@ const store = {  // последний адрес платы — удобств�
 
 const linkLabel = () => (link?.kind === "wifi" ? `Wi-Fi ${link.name}` : "USB");
 
+// Размер экрана платы — только из CAPS: подписи поворота, холст превью (1:1, мелкие экраны — ×2)
+function applyCaps(c) {
+  caps = c;
+  out.width = c.width; out.height = c.height;
+  out.style.width = `${c.width * Math.max(1, Math.floor(320 / Math.max(c.width, c.height)))}px`;
+  const rot = $("rot");
+  rot.value = c.rotation;
+  for (const o of rot.options) {
+    const r = +o.value, [w, h] = (r & 1) === (c.rotation & 1) ? [c.width, c.height] : [c.height, c.width];
+    o.textContent = `${w >= h ? "ландшафт" : "портрет"}${r >= 2 ? " 180°" : ""} ${w}×${h}`;
+  }
+}
+
+// Плата сменила поворот (ответ на CONFIG или CAPS, пришедший позже ожидания)
+function onRotated(c) {
+  applyCaps(c);
+  if (region?.k) adaptRegion(); else region = null;  // кратная рамка перестраивается под новый W×H
+  newFrame = true; drawSel();
+  if (region) log(`область: ${describe(region)}`);
+  log(`поворот ${c.rotation}: ${c.width}×${c.height}`);
+}
+
 async function connectLink() {
   link = target.kind === "wifi" ? new espd.WsLink(target.host, log) : new espd.SerialLink(port, log);
   caps = await link.connect();
   const rot = +$("rot").value;
   if (caps.rotation !== rot) caps = await link.configRotation(rot);
-  out.width = caps.width; out.height = caps.height;
+  applyCaps(caps);
   log(`подключено (${linkLabel()}): ${caps.firmware}, ${caps.profile}, ${caps.width}×${caps.height} rot ${caps.rotation}, буферов ${caps.rxBuffers}`);
   setStatus(`плата: ${caps.width}×${caps.height} · ${linkLabel()}`, "ok");
   drawSel();
@@ -246,7 +268,10 @@ async function useTarget(t) {
 
 $("btnPort").onclick = async () => {
   try {
-    const p = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+    // Espressif (встроенный USB у C3/C6) и мосты USB-UART на DevKit с классическим ESP32: CP210x, CH340
+    const p = await navigator.serial.requestPort({
+      filters: [{ usbVendorId: 0x303a }, { usbVendorId: 0x10c4 }, { usbVendorId: 0x1a86 }],
+    });
     port = p;
     $("netBox").hidden = true;
     await useTarget({ kind: "usb" });
@@ -544,7 +569,7 @@ let pRegion = null, pView = { s: 0, ox: 0, oy: 0, dpr: 1 }, pRaf = 0;  // s = 0 
 
 function openPicker() {
   if (!stream) return;
-  // по умолчанию — рамка ×4 по центру (640×512 на экране платы 160×128)
+  // по умолчанию — рамка ×4 по центру (на экране 160×128 — 640×512; если не влезает, наибольшая кратная)
   const sz = srcSize();
   pRegion = region ? { ...region } : (maxK() >= 1 ? placeK(sz.w / 2, sz.h / 2, Math.min(4, maxK())) : null);
   picker.hidden = false;
@@ -699,6 +724,7 @@ async function start() {
     if (!newFrame && now - lastSend < 1000) { acc.idle++; await frameArrived(1000 - (now - lastSend)); continue; }
     // Не чаще целевого fps: ждём остаток периода (или следующий кадр — тогда проверим снова)
     if (now - lastSend < period - 1) { await frameArrived(period - (now - lastSend)); continue; }
+    if (link.caps && link.caps !== caps) onRotated(link.caps);
     newFrame = false;
     const t0 = performance.now();
     renderFrame();
@@ -836,12 +862,10 @@ $("adapt").onchange = () => { ctl = $("adapt").checked ? new espd.AdaptiveQualit
 $("fps").onchange = () => { if (ctl) ctl.target = +$("fps").value; };
 $("rot").onchange = async () => {
   if (!link?.alive) return;
-  caps = await link.configRotation(+$("rot").value);
-  out.width = caps.width; out.height = caps.height;
-  if (region?.k) adaptRegion(); else region = null;  // кратная рамка перестраивается под новый W×H
-  newFrame = true; drawSel();
-  if (region) log(`область: ${describe(region)}`);
-  log(`поворот ${caps.rotation}: ${caps.width}×${caps.height}`);
+  const want = +$("rot").value;
+  const c = await link.configRotation(want);
+  if (c.rotation !== want) { log("плата не подтвердила поворот"); $("rot").value = c.rotation; return; }
+  if (c !== caps) onRotated(c);
 };
 $("mode").onchange = () => { newFrame = true; };
 </script>
