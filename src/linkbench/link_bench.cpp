@@ -1,5 +1,5 @@
 // ============================================================
-// Фаза 2 — бенчмарк каналов ПК -> ESP32-C6: USB Serial/JTAG, UART0, TCP, UDP
+// Фаза 2 — бенчмарк каналов ПК -> ESP32-C3: USB Serial/JTAG, UART0 (внешний адаптер на GPIO20/21), TCP, UDP
 // Пара к host/tools/bench_link.py
 //
 // Протокол на потоковых каналах (USB, UART, TCP) — текстовые команды:
@@ -187,7 +187,7 @@ static void wifiStart() {
   }
   wifi_phy_mode_t phy;
   esp_wifi_sta_get_negotiated_phymode(&phy);
-  Serial0.printf("[wifi] %s, phy=%d (5=HE/11ax 4=HT40 3=HT20)\n", infoLine().c_str(), (int)phy);
+  Serial0.printf("[wifi] %s, phy=%d (4=HT40 3=HT20; у C3 нет 11ax)\n", infoLine().c_str(), (int)phy);
   tcpServer.begin();
   tcpServer.setNoDelay(true);
   if (udp.listen(UDP_PORT)) udp.onPacket(onUdp);

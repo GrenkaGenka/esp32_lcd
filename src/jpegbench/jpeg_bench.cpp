@@ -1,7 +1,7 @@
 // ============================================================
-// Фаза 3 — бенчмарк JPEG-декодеров на ESP32-C6
+// Фаза 3 — бенчмарк JPEG-декодеров на ESP32-C3
 // Набор картинок: data/jpegbench/jpegs.bin (host/tools/make_test_jpegs.py)
-// Вывод и команды — USB Serial/JTAG (COM9), т.к. UART-порт был недоступен
+// Вывод и команды — USB Serial/JTAG (единственный порт SuperMini без внешнего адаптера)
 // Команды: list | bench [итераций] | show [индекс] | tour
 //
 // Режимы для каждой картинки:
@@ -9,7 +9,7 @@
 //   pipe  — JPEGDEC -> сразу на дисплей через DMA (JPEG_USES_DMA, ping-pong)
 //   seq   — dec + pushImageDMA всего кадра (последовательно)
 //   lgfx  — tjpgd из LovyanGFX (drawJpg) в спрайт в RAM
-//   rom   — tjpgd из ROM C6 (RGB888) + перевод в RGB565 BE
+//   rom   — tjpgd из ROM чипа (RGB888) + перевод в RGB565 BE
 // ============================================================
 
 #include <Arduino.h>
@@ -18,7 +18,7 @@
 #include <esp_timer.h>
 
 #include "display/lgfx_st7735.hpp"
-#include "esp32c6/rom/tjpgd.h"
+#include "esp32c3/rom/tjpgd.h"
 #include "transport/usb_jtag_stream.h"
 
 extern const uint8_t jpegs_start[] asm("_binary_data_jpegbench_jpegs_bin_start");

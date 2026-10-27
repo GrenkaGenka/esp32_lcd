@@ -1,13 +1,14 @@
 // ============================================================
 // espdisp — приёмник потока кадров с ПК (протокол ESPD v1) по USB Serial/JTAG и Wi-Fi UDP
-// Пара на ПК: host/espdisp (python -m espdisp --port COM9 | --host espdisp.local)
+// Пара на ПК: host/espdisp (python -m espdisp --port COMx | --host espdisp.local)
 //
 // rx_task (prio 5):  USB -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
 // render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + ping-pong DMA -> ACK тем же маршрутом
 // wifi_task (2):     сеть из NVS (задаётся по USB: WIFI_SET) или include/secrets.h; поиск сетей; переподключение
-// Буферы: 4 приёмных (USB держит 1, сборка UDP 1, render 1, свежий кадр в очереди 1).
-// Логи — UART0 (COM8). -DESPD_NO_WIFI — собрать без Wi-Fi.
+// Буферы: ESPD_NUM_BUFS приёмных по ESPD_BUF_PAYLOAD (USB держит 1, сборка UDP 1, render 1, свежий кадр в
+// очереди 1). На C3 SuperMini — 3 по 24 КБ, только JPEG: RAM меньше (platformio.ini, env:espdisp).
+// Логи — UART0 (GPIO21, внешний USB-UART адаптер). -DESPD_NO_WIFI — собрать без Wi-Fi.
 // ============================================================
 
 #include <Arduino.h>
@@ -48,7 +49,21 @@
 #define FW_NAME "espdisp 0.3"
 #define HOSTNAME "espdisp"
 
-static constexpr int NUM_BUFS = 4;
+// Число и размер приёмных буферов — под RAM чипа (флаги сборки в platformio.ini)
+#ifndef ESPD_NUM_BUFS
+#define ESPD_NUM_BUFS 4
+#endif
+#ifndef ESPD_BUF_PAYLOAD
+#define ESPD_BUF_PAYLOAD ESPD_MAX_PAYLOAD
+#endif
+static constexpr int NUM_BUFS = ESPD_NUM_BUFS;
+static constexpr uint32_t BUF_PAYLOAD = ESPD_BUF_PAYLOAD;
+static constexpr uint32_t BUF_PACKET = sizeof(EspdHdr) + BUF_PAYLOAD + ESPD_CRC_SIZE;
+// RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
+static constexpr bool RAW_OK = BUF_PAYLOAD >= (uint32_t)DISPLAY_PROFILE.width * DISPLAY_PROFILE.height * 2;
+// Минимум 3: USB держит 1 + окно ПК в 2 кадра (приём/сборка и показ)
+static_assert(NUM_BUFS >= 3, "ESPD_NUM_BUFS: нужно не меньше 3 буферов");
+static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
 
 static LGFX_ST7735 tft;
 static JPEGDEC jpeg;
@@ -136,9 +151,9 @@ static void sendCaps(const Route &r) {
   c.width = s_W;
   c.height = s_H;
   c.rotation = tft.getRotation();
-  c.enc_mask = (1 << ESPD_ENC_RAW565) | (1 << ESPD_ENC_JPEG);
+  c.enc_mask = (RAW_OK ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG);
   c.rx_buffers = NUM_BUFS;
-  c.max_payload = (uint32_t)s_W * s_H * 2;
+  c.max_payload = BUF_PAYLOAD;  // больше буфер не примет: ПК снижает качество JPEG
   strncpy(c.profile, DISPLAY_PROFILE.name, sizeof(c.profile) - 1);
   strncpy(c.firmware, FW_NAME, sizeof(c.firmware) - 1);
   sendPacket(r, ESPD_CAPS, 0, &c, sizeof(c));
@@ -268,7 +283,7 @@ static void rxTask(void *) {
   static uint8_t chunk[2048];
   CobsDecoder dec;
   int cur = takeBuffer(true);
-  dec.setBuffer(s_bufs[cur], ESPD_MAX_PACKET);
+  dec.setBuffer(s_bufs[cur], BUF_PACKET);
 
   uint32_t lastStats = millis();
   for (;;) {
@@ -296,7 +311,7 @@ static void rxTask(void *) {
       if (h->type == ESPD_FRAME) {
         pushFrame(cur, USB_ROUTE);
         cur = takeBuffer(true);
-        dec.setBuffer(s_bufs[cur], ESPD_MAX_PACKET);
+        dec.setBuffer(s_bufs[cur], BUF_PACKET);
       } else {
         handleControl(USB_ROUTE, h, p + sizeof(EspdHdr));
       }
@@ -381,7 +396,7 @@ static void onUdp(AsyncUDPPacket &pkt) {
     memcpy(s_bufs[idx], h, sizeof(EspdHdr));
   }
   uint32_t off = (uint32_t)h->frag_idx * ESPD_UDP_FRAG;
-  if (h->frag_idx >= s_asm.cnt || off + h->len > ESPD_MAX_PAYLOAD ||
+  if (h->frag_idx >= s_asm.cnt || off + h->len > BUF_PAYLOAD ||
       (h->frag_idx + 1 < s_asm.cnt && h->len != ESPD_UDP_FRAG)) {
     s_cnt.framingErr++;
     return;
@@ -720,7 +735,7 @@ void setup() {
   s_freeQ = xQueueCreate(NUM_BUFS, 1);
   s_readyQ = xQueueCreate(NUM_BUFS, 1);
   for (uint8_t i = 0; i < NUM_BUFS; i++) {
-    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, ESPD_MAX_PACKET, MALLOC_CAP_DMA);
+    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, BUF_PACKET, MALLOC_CAP_DMA);
     if (!s_bufs[i]) {
       Serial0.println("[err] нет памяти под буферы кадров");
       return;
@@ -737,8 +752,8 @@ void setup() {
   s_wifiQ = xQueueCreate(4, sizeof(WifiCmd));
   xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
 #endif
-  Serial0.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u, wifi=%d\n", FW_NAME, DISPLAY_PROFILE.name, s_W, s_H,
-                 NUM_BUFS, (unsigned)ESPD_MAX_PACKET, (unsigned)ESP.getFreeHeap(), HAVE_WIFI);
+  Serial0.printf("[%s] %s %ux%u, буферы %u×%u Б, raw=%d, heap=%u, wifi=%d\n", FW_NAME, DISPLAY_PROFILE.name, s_W,
+                 s_H, NUM_BUFS, (unsigned)BUF_PACKET, RAW_OK, (unsigned)ESP.getFreeHeap(), HAVE_WIFI);
 }
 
 void loop() { vTaskDelete(nullptr); }

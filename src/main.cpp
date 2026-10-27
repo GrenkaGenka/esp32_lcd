@@ -1,12 +1,12 @@
 // ============================================================
-// TFT ST7735 Minimal Debug — ESP32-C6
+// TFT ST7735 Minimal Debug — ESP32-C3 SuperMini
 // Подключение:
-//   Дисплей  -> ESP32-C6 GPIO
+//   Дисплей  -> ESP32-C3 GPIO (те же номера, что на ESP32-C6-DevKitC-1)
 //   SCL/SCK  -> GPIO 6
 //   SDA/MOSI -> GPIO 7
 //   RES/RST  -> GPIO 3
 //   DC/A0    -> GPIO 4
-//   CS       -> GPIO 10   (! сменили с 18 — на ESP32-C6-DevKitC-1 GPIO18/19 = USB)
+//   CS       -> GPIO 10   (GPIO18/19 = USB D-/D+, на гребёнку SuperMini не выведены)
 //   BL/LED   -> VCC напрямую (управление недоступно на этом модуле)
 //   VCC      -> 3.3V
 //   GND      -> GND
@@ -22,7 +22,7 @@
 #define TFT_MOSI  7
 #define TFT_RST   3
 #define TFT_DC    4
-#define TFT_CS    10   // !! СМЕНИТЬ ПРОВОД CS: с GPIO18 на GPIO10 !!
+#define TFT_CS    10
 
 // --- Вариант 1: Аппаратный SPI (быстрый) ---
 // Требует явного SPI.begin() перед initR()
@@ -49,7 +49,7 @@ void setup() {
   delay(500);
   Serial.println("\n=== ST7735 TFT Debug Start ===");
 
-  // Явная инициализация SPI2 с нужными пинами (обязательно для ESP32-C6!)
+  // Явная инициализация SPI2 с нужными пинами (обязательно для ESP32-C3/C6!)
   SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);  // SCK, MISO(нет), MOSI, SS
 
   // Сброс дисплея вручную (дополнительная надёжность)
@@ -79,7 +79,7 @@ void setup() {
   tft.setCursor(5, 10);
   tft.println("ST7735 OK!");
   tft.setCursor(5, 25);
-  tft.println("ESP32-C6");
+  tft.println("ESP32-C3");
   tft.setCursor(5, 40);
   tft.setTextColor(ST77XX_YELLOW);
   tft.println("Debug Mode");

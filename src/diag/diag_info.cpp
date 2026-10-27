@@ -1,8 +1,8 @@
 // ============================================================
-// Фаза 0 — диагностика окружения и железа ESP32-C6
+// Фаза 0 — диагностика окружения и железа ESP32-C3 SuperMini
 // Порты:
-//   Serial   -> UART0 через мост CH343 (COM8)   — логи
-//   usbData  -> нативный USB Serial/JTAG (COM9) — канал данных
+//   Serial   -> UART0, GPIO21/20 (внешний USB-UART адаптер) — логи
+//   usbData  -> нативный USB Serial/JTAG (USB-C платы)    — канал данных
 // Команды по любому порту: "info", "ping", "echo <текст>"
 // ============================================================
 
@@ -15,7 +15,7 @@
 #include <esp_mac.h>
 #include <esp_system.h>
 
-#define RGB_LED_PIN 8  // встроенный WS2812 на DevKitC-1 (strapping-пин)
+#include "board_pins.h"
 
 // При ARDUINO_USB_CDC_ON_BOOT=0 глобального объекта нет — создаём свой
 HWCDC usbData;
@@ -117,12 +117,13 @@ static void handleCommand(const char *cmd, Print &out, const char *portName) {
 }
 
 void setup() {
-  Serial.begin(115200);  // UART0 -> CH343
+  Serial.begin(115200);  // UART0 -> GPIO21/20
+  pinMode(PIN_LED, OUTPUT);
   usbData.setRxBufferSize(4096);
   usbData.begin();
   delay(300);
 
-  Serial.println("\n=== DIAG (UART0 / CH343) ===");
+  Serial.println("\n=== DIAG (UART0) ===");
   printInfo(Serial);
   usbData.println("=== DIAG (USB Serial/JTAG) ===");
 }
@@ -131,14 +132,14 @@ void loop() {
   if (uartReader.feed(Serial)) handleCommand(uartReader.buf, Serial, "UART");
   if (usbReader.feed(usbData)) handleCommand(usbReader.buf, usbData, "USB");
 
-  // Сердцебиение: мигаем RGB-светодиодом и пишем в оба порта
+  // Сердцебиение: мигаем синим светодиодом и пишем в оба порта
   static uint32_t lastBeat = 0;
   static uint32_t beat = 0;
   uint32_t now = millis();
   if (now - lastBeat >= 2000) {
     lastBeat = now;
     beat++;
-    rgbLedWrite(RGB_LED_PIN, 0, (beat & 1) ? 8 : 0, 0);
+    digitalWrite(PIN_LED, (beat & 1) ? LOW : HIGH);  // горит при LOW
     Serial.printf("[uart] beat=%lu up=%lus heap=%lu\n", (unsigned long)beat,
                   (unsigned long)(now / 1000), (unsigned long)ESP.getFreeHeap());
     if (HWCDC::isConnected())
