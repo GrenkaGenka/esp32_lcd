@@ -2,8 +2,11 @@
 // Тест 3.5" 320×480 (8 бит 8080) на ESP32-WROOM-32 DevKit — подключение см. docs/tft35_esp32.md
 // Логи и команды — Serial (UART0 / CP2102, тот же порт, что и для прошивки), 115200
 // Команды: help | info | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1>
-//          panel <ili9486|ili9488|st7796|hx8357d|ili9481> | clk <МГц> | bench | anim <кадров> | tour
-// panel/inv/rgb/rot сохраняются в NVS; panel перезапускает плату (контроллер выбирается при старте).
+//          panel <ili9486|ili9488|st7796|hx8357d|ili9481> | clk <МГц> | bench [МГц] | anim <кадров> | tour | scan
+// panel/inv/rgb/rot/clk сохраняются в NVS; panel перезапускает плату (контроллер выбирается при старте).
+// bench — частоты только до рабочей (или до указанной): выше экран может сбиться.
+// scan — перебор: ногодрыг GPIO без библиотеки, затем все контроллеры LovyanGFX (каждый — с перезагрузки).
+// bb [мкс] — ногодрыг по кругу (с паузой на каждом шаге записи); pins — линии по одной в 3.3 V для мультиметра.
 // После старта — визуальный тур по кругу до любого ввода.
 // ============================================================
 
@@ -13,6 +16,7 @@
 #include <esp_timer.h>
 
 #include "display/lgfx_tft35.hpp"
+#include "bitbang8080.h"
 
 static LGFX_TFT35 *tft = nullptr;
 static Preferences prefs;
@@ -128,14 +132,19 @@ static void drawCaption(const char *l1, const char *l2) {
 
 // ---------- Бенчмарк шины ----------
 
-// I2S в режиме LCD: 80 МГц / делитель — 20, 16, 13.3, 10, 8 МГц
-static void runBench() {
+// Рабочая частота шины (NVS "clk", команда clk)
+static uint32_t s_busHz = TFT35_BUS_HZ;
+
+// I2S в режиме LCD: 80 МГц / делитель — 20, 16, 13.3, 10, 8 МГц.
+// Только до maxHz: выше рабочей частоты экран может сбиться (байт данных примет за команду)
+static void runBench(uint32_t maxHz) {
   static const uint32_t freqs[] = {8000000, 10000000, 13333333, 16000000, 20000000};
   const uint32_t bytes = (uint32_t)W() * H() * 2;
-  Serial.printf("[bench] кадр %dx%d = %u Б; fill — заливка цветом, image — кадр полосами из RAM\n", W(), H(),
-                (unsigned)bytes);
+  Serial.printf("[bench] кадр %dx%d = %u Б, частоты до %.2f МГц; fill — заливка цветом, image — кадр полосами\n",
+                W(), H(), (unsigned)bytes, maxHz / 1e6);
   Serial.println("[bench] bus_MHz | fill_ms | fill_fps | image_ms | image_fps | image_MB/s");
   for (uint32_t f : freqs) {
+    if (f > maxHz) break;
     tft->setBusClock(f);
     const int iters = 10;
     int64_t t0 = esp_timer_get_time();
@@ -153,8 +162,8 @@ static void runBench() {
     Serial.printf("[bench] %7.2f | %7.1f | %8.1f | %8.1f | %9.1f | %10.2f\n", f / 1e6, fill_us / 1e3,
                   1e6 / fill_us, img_us / 1e3, 1e6 / img_us, bytes / img_us);
   }
-  tft->setBusClock(TFT35_BUS_HZ);
-  Serial.printf("[bench] done, частота возвращена на %.2f МГц\n", TFT35_BUS_HZ / 1e6);
+  tft->setBusClock(s_busHz);
+  Serial.printf("[bench] done, частота возвращена на %.2f МГц\n", s_busHz / 1e6);
 }
 
 // Анимация: реальный fps «генерация полосы + вывод»
@@ -211,6 +220,90 @@ done:
   Serial.println("[tour] стоп");
 }
 
+// ---------- Перебор контроллеров ----------
+
+// Шаг 1 — ногодрыг без LovyanGFX (проверка проводки), шаги 2..6 — панели LovyanGFX.
+// Каждый шаг — с чистой перезагрузки: шина I2S и панель настраиваются только при старте.
+// Любой ввод — стоп. На экране — имя контроллера крупно на своём цвете фона.
+static constexpr uint8_t SCAN_STEPS = 1 + (uint8_t)Tft35Panel::COUNT;
+
+static void runScanStep(uint8_t step) {
+  Serial.printf("\n[scan %u/%u] ", step, SCAN_STEPS);
+  if (step == 1) {
+    Serial.println("ногодрыг GPIO: красный -> зелёный -> синий -> чёрный с белой полосой сверху");
+    uint32_t ms = bb8080::run();
+    Serial.printf("[scan 1] заливка 320×480 за %u мс\n", (unsigned)ms);
+  } else {
+    static const uint16_t bg[] = {C_RED, C_GREEN, C_BLUE, C_MAGENTA, C_CYAN};
+    static const char *const bgName[] = {"красный", "зелёный", "синий", "пурпурный", "голубой"};
+    const uint8_t k = step - 2;
+    tft = new LGFX_TFT35((Tft35Panel)k);
+    Serial.printf("LovyanGFX %s, фон %s\n", tft->kindName(), bgName[k]);
+    if (!tft->init()) Serial.println("[err] tft.init() failed");
+    tft->setRotation(1);
+    tft->fillScreen(bg[k]);
+    tft->setTextColor(C_WHITE, C_BLACK);
+    tft->setTextSize(6);
+    tft->setCursor(24, 100);
+    tft->print(tft->kindName());
+    tft->setTextSize(3);
+    tft->setCursor(24, 200);
+    tft->printf("step %u/%u", step, SCAN_STEPS);
+  }
+  bool stop = !waitOrInput(6000);
+  if (stop || step >= SCAN_STEPS) {
+    prefs.putUChar("scan", 0);
+    Serial.println(stop ? "[scan] остановлен" : "[scan] готово");
+  } else {
+    prefs.putUChar("scan", step + 1);
+  }
+  Serial.flush();
+  ESP.restart();
+}
+
+// ---------- Проводка без LovyanGFX ----------
+// После bb/pins пины отцеплены от I2S — для команд LovyanGFX нужен reboot
+
+// Ногодрыг по кругу до любого ввода; slowUs — пауза на каждом шаге записи
+static void runBitbang(uint32_t slowUs) {
+  Serial.printf("[bb] ногодрыг, пауза %u мкс: красный -> зелёный -> синий -> чёрный с белой полосой; "
+                "любой ввод — стоп\n", (unsigned)slowUs);
+  for (uint32_t pass = 1;; pass++) {
+    uint32_t ms = bb8080::run(slowUs);
+    Serial.printf("[bb] круг %u, заливка за %u мс\n", (unsigned)pass, (unsigned)ms);
+    if (!waitOrInput(2000)) break;
+  }
+  Serial.println("[bb] стоп; для LovyanGFX — reboot");
+}
+
+// По одной линии в 3.3 V, остальные в 0 — мерить мультиметром на штырьке шилда.
+// Следующая линия — по Enter, q + Enter — стоп
+static void runPins() {
+  bb8080::begin();
+  while (Serial.available()) Serial.read();
+  Serial.println("[pins] по одной линии в 3.3 V, остальные 0 V; Enter — следующая, q — стоп");
+  for (int i = 0; i < bb8080::NUM_LINES; i++) {
+    for (int j = 0; j < bb8080::NUM_LINES; j++) digitalWrite(bb8080::LINES[j].pin, j == i);
+    Serial.printf("[pins] %d/%d  %s (GPIO%d) = 3.3 V — мерить на штырьке %s шилда\n", i + 1, bb8080::NUM_LINES,
+                  bb8080::LINES[i].name, bb8080::LINES[i].pin, bb8080::LINES[i].name);
+    String in;
+    for (;;) {
+      if (!Serial.available()) { delay(10); continue; }
+      char c = (char)Serial.read();
+      if (c == '\r' || c == '\n') break;
+      in += c;
+    }
+    while (Serial.available()) {  // хвост \r\n
+      char c = (char)Serial.peek();
+      if (c != '\r' && c != '\n') break;
+      Serial.read();
+    }
+    if (in.startsWith("q")) break;
+  }
+  for (int j = 0; j < bb8080::NUM_LINES; j++) digitalWrite(bb8080::LINES[j].pin, LOW);
+  Serial.println("[pins] стоп, все линии 0 V; для LovyanGFX — reboot");
+}
+
 // ---------- Команды ----------
 
 static void printInfo() {
@@ -253,24 +346,39 @@ static void handle(String line) {
     }
     Serial.println("[panel] варианты: ili9486 ili9488 st7796 hx8357d ili9481");
   } else if (cmd == "clk") {
-    tft->setBusClock((uint32_t)(arg.toFloat() * 1e6f));
-    Serial.printf("[clk] %.2f МГц (I2S: 80 МГц / целый делитель, максимум 20)\n", tft->busClock() / 1e6);
-  } else if (cmd == "bench") runBench();
+    s_busHz = (uint32_t)(arg.toFloat() * 1e6f);
+    tft->setBusClock(s_busHz);
+    prefs.putUInt("clk", s_busHz);
+    Serial.printf("[clk] %.2f МГц, сохранено (I2S: 80 МГц / целый делитель, максимум 20)\n", s_busHz / 1e6);
+  } else if (cmd == "bench") runBench(arg.length() ? (uint32_t)(arg.toFloat() * 1e6f) : s_busHz);
   else if (cmd == "anim") runAnim(arg.length() ? arg.toInt() : 100);
   else if (cmd == "tour") runTour();
+  else if (cmd == "bb") runBitbang(arg.length() ? arg.toInt() : 0);
+  else if (cmd == "pins") runPins();
+  else if (cmd == "reboot") ESP.restart();
+  else if (cmd == "scan") {
+    prefs.putUChar("scan", 1);
+    Serial.println("[scan] перебор контроллеров с перезагрузкой, любой ввод — стоп");
+    Serial.flush();
+    ESP.restart();
+  }
   else
     Serial.println("cmd: info | bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | "
-                   "panel ili9486|ili9488|st7796|hx8357d|ili9481 | clk MHz | bench | anim N | tour");
+                   "panel ili9486|ili9488|st7796|hx8357d|ili9481 | clk MHz | bench [MHz] | anim N | tour | scan | "
+                   "bb [мкс] | pins | reboot");
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
   prefs.begin("tft35", false);
+  if (uint8_t step = prefs.getUChar("scan", 0)) runScanStep(step);  // не возвращается
   uint8_t kind = prefs.getUChar("panel", (uint8_t)Tft35Panel::ILI9486);
   if (kind >= (uint8_t)Tft35Panel::COUNT) kind = (uint8_t)Tft35Panel::ILI9486;
   tft = new LGFX_TFT35((Tft35Panel)kind, prefs.getBool("rgb", false));
-  Serial.printf("\n=== TFT35TEST panel=%s bus=%.2fMHz ===\n", tft->kindName(), TFT35_BUS_HZ / 1e6);
+  s_busHz = prefs.getUInt("clk", TFT35_BUS_HZ);
+  tft->setBusClock(s_busHz);
+  Serial.printf("\n=== TFT35TEST panel=%s bus=%.2fMHz ===\n", tft->kindName(), s_busHz / 1e6);
 
   band = (lgfx::swap565_t *)heap_caps_malloc(MAX_W * BAND_ROWS * sizeof(lgfx::swap565_t), MALLOC_CAP_DMA);
   if (!band) {
@@ -287,8 +395,7 @@ void setup() {
 
   drawBars();
   delay(1500);
-  runBench();
-  runAnim(60);
+  runAnim(30);
   Serial.println("[ready] команды: help; без ввода — визуальный тур по кругу");
   runTour();
 }

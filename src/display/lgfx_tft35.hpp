@@ -13,8 +13,10 @@ enum class Tft35Panel : uint8_t { ILI9486, ILI9488, ST7796, HX8357D, ILI9481, CO
 
 static const char *const TFT35_PANEL_NAMES[] = {"ili9486", "ili9488", "st7796", "hx8357d", "ili9481"};
 
-// Частоты I2S в режиме LCD: 80 МГц / целый делитель, максимум 20 МГц
-static constexpr uint32_t TFT35_BUS_HZ = 20000000;
+// Частоты I2S в режиме LCD: 80 МГц / целый делитель, максимум 20 МГц.
+// 10 МГц: на 20 МГц через буферы шилда и провода экран сбивался (байт данных -> команда),
+// а вывод кадра всё равно упирается в CPU — 25 fps уже с 10 МГц
+static constexpr uint32_t TFT35_BUS_HZ = 10000000;
 
 class LGFX_TFT35 : public lgfx::LGFX_Device {
  public:
