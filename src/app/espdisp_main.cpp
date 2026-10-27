@@ -1,13 +1,17 @@
 // ============================================================
-// espdisp — приёмник потока кадров с ПК (протокол ESPD v1) по USB Serial/JTAG и Wi-Fi UDP
-// Пара на ПК: host/espdisp (python -m espdisp --port COM9 | --host espdisp.local)
+// espdisp — приёмник потока кадров с ПК (протокол ESPD v2) по последовательному каналу и Wi-Fi UDP
+// Пара на ПК: host/espdisp (python -m espdisp --port COMx | --host espdisp.local)
+// Платы (выбор при сборке):
+//   ESP32-C6 + ST7735 (по умолчанию): канал — USB Serial/JTAG, логи — UART0
+//   -DESPD_BOARD_ESP32_TFT35: ESP32-WROOM-32 + 3.5" 320×480 ILI9486 (docs/tft35_esp32.md):
+//     канал — UART0 через CP2102 (ESPD_UART_BAUD), логи — UART1 TX на PIN_LOG_TX
 //
-// rx_task (prio 5):  USB -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
+// rx_task (prio 5):  serial -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
 // render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + ping-pong DMA -> ACK тем же маршрутом
 // wifi_task (2):     сеть из NVS (задаётся по USB: WIFI_SET) или include/secrets.h; поиск сетей; переподключение
-// Буферы: 4 приёмных (USB держит 1, сборка UDP 1, render 1, свежий кадр в очереди 1).
-// Логи — UART0 (COM8). -DESPD_NO_WIFI — собрать без Wi-Fi.
+// Буферы: ESPD_NUM_BUFS приёмных по ESPD_BUF_PAYLOAD (serial держит 1, сборка UDP 1, render 1, свежий кадр
+// в очереди 1); CAPS.max_payload = размер буфера — больший кадр ПК сжимает сильнее. -DESPD_NO_WIFI — без Wi-Fi.
 // ============================================================
 
 #include <Arduino.h>
@@ -16,6 +20,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_rom_crc.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -40,17 +45,53 @@
 #define HAVE_WIFI 0
 #endif
 
-#include "display/lgfx_st7735.hpp"
 #include "proto.h"
 #include "proto/cobs.h"
-#include "transport/usb_jtag_link.h"
 
-#define FW_NAME "espdisp 0.3"
+#if defined(ESPD_BOARD_ESP32_TFT35)
+#include "board_pins_esp32.h"
+#include "display/lgfx_tft35.hpp"
+#include "transport/uart_link.h"
+namespace Link = UartLink;
+static LGFX_TFT35 tft(Tft35Panel::ILI9486);
+static const char *const PROFILE_NAME = "ili9486_320x480";
+static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
+#define LOG Serial1  // UART0 занят каналом данных
+#define LINK_NAME "UART"
+#ifndef ESPD_UART_BAUD
+#define ESPD_UART_BAUD 921600
+#endif
+#else
+#include "display/lgfx_st7735.hpp"
+#include "transport/usb_jtag_link.h"
+namespace Link = UsbJtagLink;
+static LGFX_ST7735 tft;
+static const char *const PROFILE_NAME = DISPLAY_PROFILE.name;
+static constexpr uint8_t PROFILE_ROTATION = DISPLAY_PROFILE.rotation;
+#define LOG Serial0
+#define LINK_NAME "USB"
+#endif
+
+#define FW_NAME "espdisp 0.4"
 #define HOSTNAME "espdisp"
 
-static constexpr int NUM_BUFS = 4;
+// Число и размер приёмных буферов — под RAM чипа (флаги сборки в platformio.ini)
+#ifndef ESPD_NUM_BUFS
+#define ESPD_NUM_BUFS 4
+#endif
+#ifndef ESPD_BUF_PAYLOAD
+#define ESPD_BUF_PAYLOAD (132 * 162 * 2)  // полный кадр GRAM ST7735 в RGB565
+#endif
+#ifndef ESPD_UDP_PACE
+#define ESPD_UDP_PACE 0  // CAPS.udp_pace: темп фрагментов UDP для ПК, 0 — без пауз
+#endif
+static constexpr int NUM_BUFS = ESPD_NUM_BUFS;
+static constexpr uint32_t BUF_PAYLOAD = ESPD_BUF_PAYLOAD;
+static constexpr uint32_t BUF_PACKET = sizeof(EspdHdr) + BUF_PAYLOAD + ESPD_CRC_SIZE;
+// Минимум 3: serial держит 1 + окно ПК в 2 кадра (приём/сборка и показ)
+static_assert(NUM_BUFS >= 3, "ESPD_NUM_BUFS: нужно не меньше 3 буферов");
+static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
 
-static LGFX_ST7735 tft;
 static JPEGDEC jpeg;
 
 static uint8_t *s_bufs[NUM_BUFS];
@@ -122,7 +163,7 @@ static void sendPacket(const Route &r, uint8_t type, uint16_t frameId, const voi
     uint8_t enc[sizeof(raw) + 4];
     size_t m = cobsEncode(raw, n, enc);
     enc[m++] = 0;
-    UsbJtagLink::write(enc, m);
+    Link::write(enc, m);
   }
 #if HAVE_WIFI
   else if (r.ip) {
@@ -136,10 +177,13 @@ static void sendCaps(const Route &r) {
   c.width = s_W;
   c.height = s_H;
   c.rotation = tft.getRotation();
-  c.enc_mask = (1 << ESPD_ENC_RAW565) | (1 << ESPD_ENC_JPEG);
+  // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
+  bool rawOk = BUF_PAYLOAD >= (uint32_t)s_W * s_H * 2;
+  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG);
   c.rx_buffers = NUM_BUFS;
-  c.max_payload = (uint32_t)s_W * s_H * 2;
-  strncpy(c.profile, DISPLAY_PROFILE.name, sizeof(c.profile) - 1);
+  c.udp_pace = ESPD_UDP_PACE;
+  c.max_payload = BUF_PAYLOAD;  // больше буфер не примет: ПК снижает качество JPEG
+  strncpy(c.profile, PROFILE_NAME, sizeof(c.profile) - 1);
   strncpy(c.firmware, FW_NAME, sizeof(c.firmware) - 1);
   sendPacket(r, ESPD_CAPS, 0, &c, sizeof(c));
 }
@@ -251,28 +295,32 @@ static void sendStats(uint32_t now, uint32_t dtMs) {
   sendPacket(USB_ROUTE, ESPD_STATS, 0, &st, sizeof(st));
 #if HAVE_WIFI
   if (s_udpPeer.ip && now - s_udpPeerSeenMs < 5000) sendPacket(s_udpPeer, ESPD_STATS, 0, &st, sizeof(st));
-  Serial0.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u udp_lost=%u rx=%uKB heap=%u rssi=%d\n",
+  LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u udp_lost=%u rx=%uKB heap=%u rssi=%d\n",
                  st.fps_x100 / 100.0f, (unsigned)st.frames_shown, (unsigned)st.frames_dropped,
                  (unsigned)st.crc_errors, (unsigned)st.framing_errors, (unsigned)s_cnt.udpLost,
                  (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap, (int)WiFi.RSSI());
 #else
-  Serial0.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u rx=%uKB heap=%u\n", st.fps_x100 / 100.0f,
+  LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u rx=%uKB heap=%u\n", st.fps_x100 / 100.0f,
                  (unsigned)st.frames_shown, (unsigned)st.frames_dropped, (unsigned)st.crc_errors,
                  (unsigned)st.framing_errors, (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap);
 #endif
 }
 
-// ---------- Приём по USB ----------
+// ---------- Приём по последовательному каналу ----------
+
+#if HAVE_WIFI
+static void expireAssembly();
+#endif
 
 static void rxTask(void *) {
   static uint8_t chunk[2048];
   CobsDecoder dec;
   int cur = takeBuffer(true);
-  dec.setBuffer(s_bufs[cur], ESPD_MAX_PACKET);
+  dec.setBuffer(s_bufs[cur], BUF_PACKET);
 
   uint32_t lastStats = millis();
   for (;;) {
-    size_t n = UsbJtagLink::read(chunk, sizeof(chunk), 20);
+    size_t n = Link::read(chunk, sizeof(chunk), 20);
     s_cnt.rxBytes += n;
     for (size_t i = 0; i < n; i++) {
       CobsDecoder::Result r = dec.feed(chunk[i]);
@@ -296,12 +344,15 @@ static void rxTask(void *) {
       if (h->type == ESPD_FRAME) {
         pushFrame(cur, USB_ROUTE);
         cur = takeBuffer(true);
-        dec.setBuffer(s_bufs[cur], ESPD_MAX_PACKET);
+        dec.setBuffer(s_bufs[cur], BUF_PACKET);
       } else {
         handleControl(USB_ROUTE, h, p + sizeof(EspdHdr));
       }
     }
 
+#if HAVE_WIFI
+    expireAssembly();
+#endif
     uint32_t now = millis();
     if (now - lastStats >= 1000) {
       sendStats(now, now - lastStats);
@@ -313,22 +364,78 @@ static void rxTask(void *) {
 // ---------- Приём по Wi-Fi UDP ----------
 
 #if HAVE_WIFI
-// Сборка фрагментированного кадра (только из колбэка AsyncUDP — одна задача)
+// Сборка фрагментированного кадра. Меняют колбэк AsyncUDP и rx_task (тайм-аут) — под мьютексом.
+// Тайм-аут обязателен: если последний кадр сессии потерял фрагмент, сборка держала буфер вечно —
+// оставшихся двух не хватало, и следующий поток (в т. ч. по serial) терял каждый второй кадр.
 struct Assembly {
   int idx = -1;
   uint16_t fid;
   uint8_t cnt, got;
   uint32_t total;
+  uint32_t lastMs;  // время последнего фрагмента
+  Route route;
   uint32_t mask[8];  // принятые фрагменты, до 256
 };
 static Assembly s_asm;
+static SemaphoreHandle_t s_asmMutex;
+static constexpr uint32_t ASM_TIMEOUT_MS = 500;
 
-static void dropAssembly(const Route &r) {
+static void dropAssembly() {
   if (s_asm.idx < 0) return;
   s_cnt.udpLost++;
-  sendAck(r, s_asm.fid, ESPD_ACK_DROPPED, 0);  // ПК сразу освободит окно
+  sendAck(s_asm.route, s_asm.fid, ESPD_ACK_DROPPED, 0);  // ПК сразу освободит окно
   releaseBuffer(s_asm.idx);
   s_asm.idx = -1;
+}
+
+static void expireAssembly() {
+  if (s_asm.idx < 0) return;  // чтение без мьютекса — только подсказка, решение — под ним
+  xSemaphoreTake(s_asmMutex, portMAX_DELAY);
+  if (s_asm.idx >= 0 && millis() - s_asm.lastMs > ASM_TIMEOUT_MS) dropAssembly();
+  xSemaphoreGive(s_asmMutex);
+}
+
+static void onFragment(const EspdHdr *h, const uint8_t *payload, const Route &r) {
+  // Новый кадр — незавершённый предыдущий потерян
+  if (s_asm.idx < 0 || h->frame_id != s_asm.fid) {
+    dropAssembly();
+    int idx = takeBuffer(false);
+    if (idx < 0) {
+      s_cnt.dropped++;
+      return;
+    }
+    s_asm.idx = idx;
+    s_asm.fid = h->frame_id;
+    s_asm.cnt = h->frag_cnt;
+    s_asm.got = 0;
+    s_asm.total = 0;
+    s_asm.route = r;
+    memset(s_asm.mask, 0, sizeof(s_asm.mask));
+    memcpy(s_bufs[idx], h, sizeof(EspdHdr));
+  }
+  uint32_t off = (uint32_t)h->frag_idx * ESPD_UDP_FRAG;
+  if (h->frag_idx >= s_asm.cnt || off + h->len > BUF_PAYLOAD ||
+      (h->frag_idx + 1 < s_asm.cnt && h->len != ESPD_UDP_FRAG)) {
+    s_cnt.framingErr++;
+    return;
+  }
+  s_asm.lastMs = millis();
+  uint32_t bit = 1u << (h->frag_idx & 31);
+  uint32_t &word = s_asm.mask[h->frag_idx >> 5];
+  if (word & bit) return;  // дубликат
+  word |= bit;
+  memcpy(s_bufs[s_asm.idx] + sizeof(EspdHdr) + off, payload, h->len);
+  s_asm.got++;
+  if (h->frag_idx + 1 == s_asm.cnt) s_asm.total = off + h->len;
+
+  if (s_asm.got == s_asm.cnt) {
+    EspdHdr *fh = (EspdHdr *)s_bufs[s_asm.idx];
+    fh->len = s_asm.total;
+    fh->frag_idx = 0;
+    fh->frag_cnt = 1;
+    pushFrame(s_asm.idx, r);
+    s_asm.idx = -1;
+  }
 }
 
 static void onUdp(AsyncUDPPacket &pkt) {
@@ -363,45 +470,9 @@ static void onUdp(AsyncUDPPacket &pkt) {
     pushFrame(idx, r);
     return;
   }
-
-  // Новый кадр — незавершённый предыдущий потерян
-  if (s_asm.idx < 0 || h->frame_id != s_asm.fid) {
-    dropAssembly(r);
-    int idx = takeBuffer(false);
-    if (idx < 0) {
-      s_cnt.dropped++;
-      return;
-    }
-    s_asm.idx = idx;
-    s_asm.fid = h->frame_id;
-    s_asm.cnt = h->frag_cnt;
-    s_asm.got = 0;
-    s_asm.total = 0;
-    memset(s_asm.mask, 0, sizeof(s_asm.mask));
-    memcpy(s_bufs[idx], h, sizeof(EspdHdr));
-  }
-  uint32_t off = (uint32_t)h->frag_idx * ESPD_UDP_FRAG;
-  if (h->frag_idx >= s_asm.cnt || off + h->len > ESPD_MAX_PAYLOAD ||
-      (h->frag_idx + 1 < s_asm.cnt && h->len != ESPD_UDP_FRAG)) {
-    s_cnt.framingErr++;
-    return;
-  }
-  uint32_t bit = 1u << (h->frag_idx & 31);
-  uint32_t &word = s_asm.mask[h->frag_idx >> 5];
-  if (word & bit) return;  // дубликат
-  word |= bit;
-  memcpy(s_bufs[s_asm.idx] + sizeof(EspdHdr) + off, payload, h->len);
-  s_asm.got++;
-  if (h->frag_idx + 1 == s_asm.cnt) s_asm.total = off + h->len;
-
-  if (s_asm.got == s_asm.cnt) {
-    EspdHdr *fh = (EspdHdr *)s_bufs[s_asm.idx];
-    fh->len = (uint16_t)s_asm.total;
-    fh->frag_idx = 0;
-    fh->frag_cnt = 1;
-    pushFrame(s_asm.idx, r);
-    s_asm.idx = -1;
-  }
+  xSemaphoreTake(s_asmMutex, portMAX_DELAY);
+  onFragment(h, payload, r);
+  xSemaphoreGive(s_asmMutex);
 }
 
 // Коды отключения ESP-IDF (wifi_err_reason_t) -> что показать пользователю
@@ -427,7 +498,7 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       s_wifiState = ESPD_WIFI_CONNECTED;
       s_wifiReason = 0;
-      Serial0.printf("[wifi] IP %s, RSSI %d, канал %d\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(),
+      LOG.printf("[wifi] IP %s, RSSI %d, канал %d\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(),
                      (int)WiFi.channel());
       MDNS.end();
       if (MDNS.begin(HOSTNAME)) MDNS.addService("espdisp", "udp", ESPD_UDP_PORT);
@@ -445,7 +516,7 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
       // Идёт попытка: разрыв прежней связи (смена сети) — не ошибка; показываем только «нет сети»/«пароль»
       if (s_wifiState == ESPD_WIFI_CONNECTING && st == ESPD_WIFI_DISCONNECTED) st = ESPD_WIFI_CONNECTING;
       if (s_wifiSource != ESPD_WIFI_SRC_NONE) s_wifiState = st;
-      if (reason != s_wifiReason) Serial0.printf("[wifi] отключено, причина %u\n", reason);
+      if (reason != s_wifiReason) LOG.printf("[wifi] отключено, причина %u\n", reason);
       s_wifiReason = reason;
       s_netChanged = true;
       break;
@@ -493,7 +564,7 @@ static void connectNow() {
   s_lastAttemptMs = millis();
   if (s_wifiSource == ESPD_WIFI_SRC_NONE) {
     s_wifiState = ESPD_WIFI_OFF;
-    Serial0.println("[wifi] сеть не задана — задайте по USB: python -m espdisp.wifi --port COMx");
+    LOG.println("[wifi] сеть не задана — задайте по USB: python -m espdisp.wifi --port COMx");
     s_netChanged = true;
     return;
   }
@@ -503,7 +574,7 @@ static void connectNow() {
   // Пики тока передатчика на полной мощности (19.5 дБм) просаживают питание платы: встроенный
   // USB-хаб CH334 переподключается каждые 10–20 с (фаза 6). Сигнал −44 дБм — запас большой.
   WiFi.setTxPower(ESPD_WIFI_TX_POWER);
-  Serial0.printf("[wifi] подключение к '%s' (%s)\n", s_ssid, s_wifiSource == ESPD_WIFI_SRC_NVS ? "NVS" : "secrets.h");
+  LOG.printf("[wifi] подключение к '%s' (%s)\n", s_ssid, s_wifiSource == ESPD_WIFI_SRC_NVS ? "NVS" : "secrets.h");
   s_netChanged = true;
 }
 
@@ -515,7 +586,7 @@ static void doScan() {
     WiFi.disconnect(false, false);
   }
   int n = WiFi.scanNetworks(false, false);
-  Serial0.printf("[wifi] поиск сетей: %d\n", n);
+  LOG.printf("[wifi] поиск сетей: %d\n", n);
   if (n <= 0) {
     EspdWifiScanResult r = {};
     r.flags = ESPD_SCAN_LAST | ESPD_SCAN_EMPTY;
@@ -558,11 +629,11 @@ static void wifiTask(void *) {
         if (c.set.flags & ESPD_WIFI_FORGET) {
           prefs.remove("ssid");
           prefs.remove("pass");
-          Serial0.println("[wifi] сеть из NVS стёрта");
+          LOG.println("[wifi] сеть из NVS стёрта");
         } else {
           prefs.putString("ssid", c.set.ssid);
           prefs.putString("pass", c.set.password);
-          Serial0.printf("[wifi] новая сеть '%s' сохранена в NVS\n", c.set.ssid);
+          LOG.printf("[wifi] новая сеть '%s' сохранена в NVS\n", c.set.ssid);
         }
         loadCredentials(prefs);
         connectNow();
@@ -623,29 +694,32 @@ static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
 }
 
 static void drawSplash() {
+  // Масштаб шрифта под экран: 1 на 160×128, 2 на 480×320 (строки — в единицах 12 px × масштаб)
+  const int ts = min(s_W, s_H) >= 240 ? 2 : 1;
+  auto line = [ts](int y12) { tft.setCursor(4 * ts, y12 * ts); };
   tft.fillScreen((uint16_t)0x0000);
   tft.setTextColor((uint16_t)0x07FF);
-  tft.setTextSize(1);
-  tft.setCursor(4, 4);
+  tft.setTextSize(ts);
+  line(4);
   tft.print(FW_NAME);
   tft.setTextColor((uint16_t)0xFFFF);
-  tft.setCursor(4, 18);
-  tft.printf("%s", DISPLAY_PROFILE.name);
-  tft.setCursor(4, 30);
+  line(18);
+  tft.printf("%s", PROFILE_NAME);
+  line(30);
   tft.printf("%ux%u rot %d", s_W, s_H, tft.getRotation());
   tft.setTextColor((uint16_t)0xFFE0);
-  tft.setCursor(4, 46);
-  tft.print("USB: COM / waiting");
+  line(46);
+  tft.print(LINK_NAME ": COM / waiting");
 #if HAVE_WIFI
-  tft.setCursor(4, 58);
+  line(58);
   switch (s_wifiState) {
     case ESPD_WIFI_CONNECTED: tft.printf("WiFi: %s", WiFi.localIP().toString().c_str()); break;
-    case ESPD_WIFI_OFF: tft.print("WiFi: not set (USB)"); break;
+    case ESPD_WIFI_OFF: tft.print("WiFi: not set (" LINK_NAME ")"); break;
     case ESPD_WIFI_NO_AP: tft.printf("WiFi: no %.12s", s_ssid); break;
     case ESPD_WIFI_AUTH_FAIL: tft.print("WiFi: bad password"); break;
     default: tft.printf("WiFi: %.14s...", s_ssid); break;
   }
-  tft.setCursor(4, 70);
+  line(70);
   tft.print(HOSTNAME ".local:5005");
 #endif
 }
@@ -703,42 +777,84 @@ static void renderTask(void *) {
 static int uartVprintf(const char *fmt, va_list ap) {
   char b[200];
   int n = vsnprintf(b, sizeof(b), fmt, ap);
-  Serial0.write((const uint8_t *)b, min(n, (int)sizeof(b) - 1));
+  LOG.write((const uint8_t *)b, min(n, (int)sizeof(b) - 1));
   return n;
 }
 
+// Ошибка старта: в лог, на экран и — пока канал не запущен — в UART0 (на ESP32 + CP2102 логи на GPIO2
+// без адаптера не видны, а UART0 до Link::begin ещё консоль загрузчика, 115200)
+static void fatal(const char *fmt, ...) {
+  char b[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  LOG.printf("[err] %s\n", b);
+#if defined(ESPD_BOARD_ESP32_TFT35)
+  esp_rom_printf("[espdisp] %s\n", b);
+#endif
+  tft.setTextColor((uint16_t)0xF800, (uint16_t)0x0000);
+  tft.setCursor(4, s_H - 40);
+  tft.print(b);
+}
+
 void setup() {
-  Serial0.begin(115200);
-  esp_log_set_vprintf(uartVprintf);  // ESP-IDF лог — только в UART, не в USB-поток
+#if defined(ESPD_BOARD_ESP32_TFT35)
+  // Только TX: при rx=-1 и заданном tx ядро не подставляет RX1 по умолчанию (он занят шиной LCD)
+  LOG.begin(115200, SERIAL_8N1, PIN_LOG_RX, PIN_LOG_TX);
+#else
+  LOG.begin(115200);
+#endif
+  esp_log_set_vprintf(uartVprintf);  // ESP-IDF лог — только в UART логов, не в канал данных
 
   tft.init();
-  tft.setRotation(DISPLAY_PROFILE.rotation);
+  tft.setRotation(PROFILE_ROTATION);
   s_W = tft.width();
   s_H = tft.height();
   drawSplash();
 
+  // Канал — до буферов кадров: его кольцу приёма нужен непрерывный блок, а после буферов
+  // ESP32 без PSRAM остаётся с кусками по ~16 КБ
+#if defined(ESPD_BOARD_ESP32_TFT35)
+  esp_rom_printf("[espdisp] %s, heap=%u, largest=%u; UART0 -> %u baud\n", FW_NAME, (unsigned)ESP.getFreeHeap(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESPD_UART_BAUD);
+  if (!Link::begin(ESPD_UART_BAUD, 16384)) {
+#else
+  if (!Link::begin(16384)) {
+#endif
+    fatal(LINK_NAME " link init failed");
+    return;
+  }
   s_freeQ = xQueueCreate(NUM_BUFS, 1);
   s_readyQ = xQueueCreate(NUM_BUFS, 1);
   for (uint8_t i = 0; i < NUM_BUFS; i++) {
-    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, ESPD_MAX_PACKET, MALLOC_CAP_DMA);
+    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, BUF_PACKET, MALLOC_CAP_DMA);
     if (!s_bufs[i]) {
-      Serial0.println("[err] нет памяти под буферы кадров");
+      fatal("no RAM for frame buffer %u (%u B), heap=%u, largest=%u", i, (unsigned)BUF_PACKET,
+            (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
       return;
     }
     xQueueSend(s_freeQ, &i, 0);
   }
-  if (!UsbJtagLink::begin(16384)) {
-    Serial0.println("[err] USB link init failed");
-    return;
-  }
+#if HAVE_WIFI
+  s_asmMutex = xSemaphoreCreateMutex();  // до rx_task: он проверяет тайм-аут сборки UDP
+#endif
+#if portNUM_PROCESSORS > 1
+  // Два ядра (ESP32): декод и вывод (~110 мс на кадр 480×320) — на ядре 1, приём — на ядре 0.
+  // Без закрепления вывод отнимал процессор у задачи AsyncUDP: фрагменты терялись, ACK опаздывали на 1.5 с
+  xTaskCreatePinnedToCore(rxTask, "rx", 4096, nullptr, 5, nullptr, 0);
+  xTaskCreatePinnedToCore(renderTask, "render", 6144, nullptr, 4, nullptr, 1);
+#else
   xTaskCreate(rxTask, "rx", 4096, nullptr, 5, nullptr);
   xTaskCreate(renderTask, "render", 6144, nullptr, 4, nullptr);
+#endif
 #if HAVE_WIFI
   s_wifiQ = xQueueCreate(4, sizeof(WifiCmd));
   xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
 #endif
-  Serial0.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u, wifi=%d\n", FW_NAME, DISPLAY_PROFILE.name, s_W, s_H,
-                 NUM_BUFS, (unsigned)ESPD_MAX_PACKET, (unsigned)ESP.getFreeHeap(), HAVE_WIFI);
+  LOG.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u (largest %u), wifi=%d\n", FW_NAME, PROFILE_NAME, s_W, s_H,
+             NUM_BUFS, (unsigned)BUF_PACKET, (unsigned)ESP.getFreeHeap(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), HAVE_WIFI);
 }
 
 void loop() { vTaskDelete(nullptr); }

@@ -39,13 +39,13 @@ HOSTNAME = "espdisp.local"
 
 # ---------- протокол ESPD: ровно столько, сколько нужно для поиска (пара к include/proto.h) ----------
 
-HDR = struct.Struct("<2sBBHBBBBBBBBH")
+HDR = struct.Struct("<2sBBHBBHHHHBBHI")  # ESPD v2, 24 байта
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 HELLO_T, CAPS_T = 1, 2
 
 
 def build_hello():
-    body = HDR.pack(b"ED", 1, HELLO_T, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+    body = HDR.pack(b"ED", 2, HELLO_T, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
 

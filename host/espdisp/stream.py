@@ -10,6 +10,8 @@ from . import proto
 from .adapt import AdaptiveQuality
 from .capture import fit_frame, to_rgb565_be
 
+Q_FLOOR = 40  # ниже не опускаемся, даже если JPEG не влезает в буфер платы (как q_min адаптации)
+
 
 def encode(img, enc, quality, subsampling):
     if enc == "raw":
@@ -52,6 +54,9 @@ class Streamer:
         caps = connect_loop(dev, self.rotate, self.log, stop)
         if caps is None:
             return
+        if self.enc == "raw" and not caps.enc_mask & (1 << proto.ENC_RAW565):
+            self.log("[host] плата не принимает RAW565 (кадр больше её буфера) — используйте --enc jpeg")
+            return
         fid = 0
         cap_t = {}  # frame_id -> момент начала захвата (для e2e)
         t_start = t_rep = time.perf_counter()
@@ -86,6 +91,16 @@ class Streamer:
             img = fit_frame(frame, caps.width, caps.height, self.mode, self.src.order)
             t2 = time.perf_counter()
             payload, enc = encode(img, self.enc, self.quality, self.subsampling)
+            # Кадр больше буфера платы (ESP32 без PSRAM — 48 КБ на 480x320): снижать q, пока JPEG не влезет
+            while enc == proto.ENC_JPEG and len(payload) > caps.max_payload and self.quality > Q_FLOOR:
+                self.quality = max(Q_FLOOR, self.quality - 10)
+                if self.ctl:
+                    self.ctl.q = self.quality
+                payload, enc = encode(img, self.enc, self.quality, self.subsampling)
+            if len(payload) > caps.max_payload:
+                self.log(f"[host] кадр {len(payload)} Б больше буфера платы ({caps.max_payload} Б) — пропущен")
+                next_t = self._pace(next_t, period)
+                continue
             t3 = time.perf_counter()
             if not dev.wait_window(self.window):
                 continue

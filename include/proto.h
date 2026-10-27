@@ -1,8 +1,9 @@
 // ============================================================
-// Протокол ESPD v1: ПК <-> ESP32-C6 (PLAN.md, раздел 3.2)
-// Пара на ПК: host/espdisp/proto.py — менять синхронно!
+// Протокол ESPD v2: ПК <-> ESP32 (PLAN.md, раздел 3.2)
+// Пара на ПК: host/espdisp/proto.py и web/espd.js — менять синхронно!
+// v2 (ветка tft35): x/y/w/h 16 бит, len 32 бита — для дисплеев больше 255 px; заголовок 24 Б.
 //
-// Пакет = PktHdr (16 Б) + payload[len] + CRC32 (4 Б, zlib/IEEE, по hdr+payload)
+// Пакет = EspdHdr (24 Б) + payload[len] + CRC32 (4 Б, zlib/IEEE, по hdr+payload)
 // На последовательном канале: COBS(пакет) + 0x00 — разделитель, ресинхронизация по нулю.
 // По UDP: один пакет = одна датаграмма (без COBS). FRAME больше ESPD_UDP_FRAG режется на фрагменты:
 //   frag_idx/frag_cnt, payload каждого (кроме последнего) ровно ESPD_UDP_FRAG байт,
@@ -15,7 +16,7 @@
 
 #define ESPD_MAGIC0 'E'
 #define ESPD_MAGIC1 'D'
-#define ESPD_VERSION 1
+#define ESPD_VERSION 2
 
 enum EspdType : uint8_t {
   ESPD_HELLO = 1,   // ПК -> ESP: запрос CAPS
@@ -51,12 +52,13 @@ struct EspdHdr {
   uint8_t version;
   uint8_t type;      // EspdType
   uint16_t frame_id;
-  uint8_t frag_idx;  // фрагментация (для UDP); по USB всегда 0/1
+  uint8_t frag_idx;  // фрагментация (для UDP); по последовательному каналу всегда 0/1
   uint8_t frag_cnt;
-  uint8_t x, y, w, h;  // ≤ 162 — помещается в uint8
-  uint8_t enc;         // EspdEnc
+  uint16_t x, y, w, h;
+  uint8_t enc;    // EspdEnc
   uint8_t flags;
-  uint16_t len;  // длина payload
+  uint16_t reserved;
+  uint32_t len;   // длина payload
 };
 
 struct EspdCaps {
@@ -64,7 +66,9 @@ struct EspdCaps {
   uint8_t rotation;
   uint8_t enc_mask;    // 1 << EspdEnc
   uint8_t rx_buffers;  // сколько кадров устройство может держать
-  uint8_t reserved;
+  // Темп фрагментов FRAME по UDP: биты 0–3 — датаграмм подряд, биты 4–7 — пауза после группы, мс.
+  // 0 — без пауз. Классический ESP32 (ядро Arduino) теряет пачки больше ~8 датаграмм
+  uint8_t udp_pace;
   uint32_t max_payload;
   char profile[24];
   char firmware[16];
@@ -138,16 +142,15 @@ struct EspdWifiScanResult {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(EspdHdr) == 16, "EspdHdr must be 16 bytes");
+static_assert(sizeof(EspdHdr) == 24, "EspdHdr must be 24 bytes");
 static_assert(sizeof(EspdWifiSet) == 99, "EspdWifiSet must be 99 bytes");
 static_assert(sizeof(EspdWifiStatus) == 45, "EspdWifiStatus must be 45 bytes");
 static_assert(sizeof(EspdWifiScanResult) == 39, "EspdWifiScanResult must be 39 bytes");
 
 static constexpr uint32_t ESPD_CRC_SIZE = 4;
-// Максимальный payload: полный кадр GRAM ST7735 132×162 RGB565
-static constexpr uint32_t ESPD_MAX_PAYLOAD = 132 * 162 * 2;
-static constexpr uint32_t ESPD_MAX_PACKET = sizeof(EspdHdr) + ESPD_MAX_PAYLOAD + ESPD_CRC_SIZE;
-
-// UDP: порт устройства и размер фрагмента (16 + 1400 + 4 = 1420 Б — без IP-фрагментации при MTU 1500)
+// UDP: порт устройства и размер фрагмента (24 + 1400 + 4 = 1428 Б — без IP-фрагментации при MTU 1500)
 static constexpr uint16_t ESPD_UDP_PORT = 5005;
 static constexpr uint16_t ESPD_UDP_FRAG = 1400;
+// Предел payload в протоколе: 255 фрагментов UDP. Реальный предел устройства — CAPS.max_payload
+// (размер его приёмного буфера, ESPD_BUF_PAYLOAD в прошивке)
+static constexpr uint32_t ESPD_MAX_PAYLOAD = 255u * ESPD_UDP_FRAG;

@@ -1,5 +1,6 @@
-// Протокол ESPD v1 для браузера — пара к include/proto.h и host/espdisp/proto.py (менять синхронно!).
-// Пакет = заголовок 16 Б + payload + CRC32 (zlib, LE, по заголовку и payload); на serial — COBS + 0x00.
+// Протокол ESPD v2 для браузера — пара к include/proto.h и host/espdisp/proto.py (менять синхронно!).
+// Пакет = заголовок 24 Б + payload + CRC32 (zlib, LE, по заголовку и payload); на serial — COBS + 0x00.
+// v2: x/y/w/h — 16 бит, len — 32 бита (дисплеи больше 255 px).
 
 export const HELLO = 1, CAPS = 2, FRAME = 3, ACK = 4, STATS = 5, CONFIG = 6, PING = 7, PONG = 8;
 // Настройка Wi-Fi платы — только по USB
@@ -11,7 +12,9 @@ export const WIFI_STATE_NAMES = ["сеть не задана", "подключе
 export const WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "задана по USB"];
 export const ENC_RAW565 = 0, ENC_JPEG = 1;
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
-const HDR_SIZE = 16;
+// Скорость serial: UART-мост платы (ESP32 + CP2102, ESPD_UART_BAUD); USB Serial/JTAG (C6/C3) её не использует
+export const SERIAL_BAUD = 921600;
+const HDR_SIZE = 24, VERSION = 2;
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -62,11 +65,12 @@ export const UDP_PORT = 5005, UDP_FRAG = 1400;  // payload фрагмента FR
 export function buildRaw(type, payload = new Uint8Array(0), { frameId = 0, x = 0, y = 0, w = 0, h = 0, enc = 0, flags = 0, fragIdx = 0, fragCnt = 1 } = {}) {
   const buf = new Uint8Array(HDR_SIZE + payload.length + 4);
   const dv = new DataView(buf.buffer);
-  buf[0] = 0x45; buf[1] = 0x44; buf[2] = 1; buf[3] = type;  // 'E' 'D', версия
+  buf[0] = 0x45; buf[1] = 0x44; buf[2] = VERSION; buf[3] = type;  // 'E' 'D', версия
   dv.setUint16(4, frameId & 0xffff, true);
   buf[6] = fragIdx; buf[7] = fragCnt;  // фрагменты — только по UDP; на serial кадр целиком (0/1)
-  buf[8] = x; buf[9] = y; buf[10] = w; buf[11] = h; buf[12] = enc; buf[13] = flags;
-  dv.setUint16(14, payload.length, true);
+  dv.setUint16(8, x, true); dv.setUint16(10, y, true); dv.setUint16(12, w, true); dv.setUint16(14, h, true);
+  buf[16] = enc; buf[17] = flags;  // 18..19 — резерв
+  dv.setUint32(20, payload.length, true);
   buf.set(payload, HDR_SIZE);
   dv.setUint32(HDR_SIZE + payload.length, crc32(buf.subarray(0, HDR_SIZE + payload.length)), true);
   return buf;
@@ -85,10 +89,10 @@ export function parse(raw) {
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const n = raw.length - 4;
   if (crc32(raw.subarray(0, n)) !== dv.getUint32(n, true)) return null;
-  if (raw[0] !== 0x45 || raw[1] !== 0x44 || raw[2] !== 1 || HDR_SIZE + dv.getUint16(14, true) !== n) return null;
+  if (raw[0] !== 0x45 || raw[1] !== 0x44 || raw[2] !== VERSION || HDR_SIZE + dv.getUint32(20, true) !== n) return null;
   return {
-    type: raw[3], frameId: dv.getUint16(4, true), x: raw[8], y: raw[9], w: raw[10], h: raw[11],
-    enc: raw[12], flags: raw[13], payload: raw.subarray(HDR_SIZE, n),
+    type: raw[3], frameId: dv.getUint16(4, true), x: dv.getUint16(8, true), y: dv.getUint16(10, true),
+    w: dv.getUint16(12, true), h: dv.getUint16(14, true), enc: raw[16], flags: raw[17], payload: raw.subarray(HDR_SIZE, n),
   };
 }
 
@@ -99,6 +103,7 @@ export function parseCaps(p) {
   const d = view(p);
   return {
     width: d.getUint16(0, true), height: d.getUint16(2, true), rotation: p[4], encMask: p[5], rxBuffers: p[6],
+    udpPace: p[7],  // биты 0–3 — датаграмм подряд, 4–7 — пауза после группы, мс; 0 — без пауз
     maxPayload: d.getUint32(8, true), profile: cstr(p.subarray(12, 36)), firmware: cstr(p.subarray(36, 52)),
   };
 }
@@ -288,7 +293,7 @@ export class SerialLink extends BaseLink {
   }
 
   async connect(timeoutMs = 5000) {
-    await this.port.open({ baudRate: 115200, bufferSize: 65536 });
+    await this.port.open({ baudRate: SERIAL_BAUD, bufferSize: 65536 });
     // DTR/RTS при открытии не трогаем: Chrome открывает порт с DTR=1, RTS=1, а сочетание DTR=0 + RTS=1
     // на USB Serial/JTAG — сброс чипа. setSignals снимает сначала DTR, затем RTS → плата перезагружалась
     // и пропадала с USB (проверено pyserial: uptime обнулялся). Прошивке состояние линий не важно.
@@ -403,8 +408,10 @@ export class WsLink extends BaseLink {
     const cnt = Math.max(1, Math.ceil(payload.length / UDP_FRAG));
     if (cnt > 255) throw new Error("кадр слишком велик для UDP");
     this.inflight.set(frameId & 0xffff, performance.now());
+    const pace = this.caps?.udpPace ?? 0, group = pace & 0x0f, gapMs = pace >> 4;  // темп, который просит плата
     let n = 0;
     for (let i = 0; i < cnt; i++) {
+      if (group && i && i % group === 0) await new Promise((r) => setTimeout(r, gapMs));
       const pkt = buildRaw(FRAME, payload.subarray(i * UDP_FRAG, (i + 1) * UDP_FRAG), { frameId, w, h, enc, fragIdx: i, fragCnt: cnt });
       await this.sendRaw(pkt);
       n += pkt.length;

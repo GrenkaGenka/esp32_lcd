@@ -79,6 +79,13 @@ class PacketTest(unittest.TestCase):
         self.assertEqual((p.type, p.frame_id, p.w, p.h, p.enc), (proto.FRAME, 1234, 160, 128, 0))
         self.assertEqual(p.payload, payload)
 
+    def test_large_display(self):
+        # v2: координаты и размеры больше 255, payload больше 64 КБ
+        payload = os.urandom(70000)
+        p = proto.parse(proto.build_raw(proto.FRAME, payload, 7, 300, 200, 480, 320, proto.ENC_JPEG))
+        self.assertEqual((p.x, p.y, p.w, p.h), (300, 200, 480, 320))
+        self.assertEqual(p.payload, payload)
+
     def test_crc_detects_corruption(self):
         raw = proto.cobs_decode(proto.build(proto.PING, b"hello")[:-1])
         self.assertIsNotNone(proto.parse(raw))
@@ -100,10 +107,10 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(len(frags), 4)
         out = bytearray(len(payload))
         for i, f in enumerate(frags):
-            self.assertLessEqual(len(f), 16 + proto.UDP_FRAG + 4)  # без IP-фрагментации
+            self.assertLessEqual(len(f), proto.HDR.size + proto.UDP_FRAG + 4)  # без IP-фрагментации
             raw = proto.parse(f)
             self.assertIsNotNone(raw)
-            _m, _v, _t, fid, fi, fc, *_ = proto.HDR.unpack(f[:16])
+            _m, _v, _t, fid, fi, fc, *_ = proto.HDR.unpack(f[: proto.HDR.size])
             self.assertEqual((fid, fi, fc), (9, i, 4))
             if i < 3:
                 self.assertEqual(len(raw.payload), proto.UDP_FRAG)
@@ -112,17 +119,17 @@ class PacketTest(unittest.TestCase):
 
     def test_struct_sizes(self):
         # должны совпадать с include/proto.h
-        self.assertEqual(proto.HDR.size, 16)
+        self.assertEqual(proto.HDR.size, 24)
         self.assertEqual(proto.CAPS_FMT.size, 52)
         self.assertEqual(proto.ACK_FMT.size, 8)
         self.assertEqual(proto.STATS_FMT.size, 32)
 
     def test_crc_matches_zlib(self):
-        body = b"\x45\x44\x01\x07" + bytes(12)
+        body = b"\x45\x44\x02\x07" + bytes(20)
         wire = proto.build(proto.PING)
         raw = proto.cobs_decode(wire[:-1])
         self.assertEqual(struct.unpack("<I", raw[-4:])[0], zlib.crc32(raw[:-4]) & 0xFFFFFFFF)
-        self.assertEqual(len(body), 16)
+        self.assertEqual(len(body), proto.HDR.size)
 
 
 class WifiProtoTest(unittest.TestCase):

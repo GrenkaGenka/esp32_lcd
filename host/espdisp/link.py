@@ -141,17 +141,18 @@ class BaseLink:
 
 
 class SerialLink(BaseLink):
-    def __init__(self, port):
+    def __init__(self, port, baud=proto.SERIAL_BAUD):
         super().__init__()
         self.port = port
+        self.baud = baud
         self.name = port
         self.ser = None
         self.parser = proto.StreamParser()
 
     def connect(self, timeout=5.0):
         s = serial.Serial()
-        s.port, s.baudrate, s.timeout, s.write_timeout = self.port, 115200, 0.05, 2
-        s.dtr = False  # линии управляют сбросом чипа — не трогать
+        s.port, s.baudrate, s.timeout, s.write_timeout = self.port, self.baud, 0.05, 2
+        s.dtr = False  # линии управляют сбросом чипа (USB Serial/JTAG и автосброс DevKit на CP2102) — не трогать
         s.rts = False
         s.open()
         self.ser = s
@@ -204,6 +205,15 @@ class SerialLink(BaseLink):
 Device = SerialLink  # прежнее имя (proto_selftest)
 
 
+def _pause(s):
+    """Пауза с точностью ~0.1 мс: sleep на основную часть, остаток — ожиданием (sleep на Windows ~1 мс)."""
+    end = time.perf_counter() + s
+    if s > 0.0015:
+        time.sleep(s - 0.0015)
+    while time.perf_counter() < end:
+        pass
+
+
 class UdpLink(BaseLink):
     expire_s = 0.25  # по Wi-Fi потерянный ACK ждать дольше незачем
     silence_s = 3.0  # нет ни STATS, ни ACK — считать связь потерянной и переподключиться
@@ -247,8 +257,12 @@ class UdpLink(BaseLink):
 
     def send_frame(self, frame_id, payload, w, h, enc, x=0, y=0):
         frags = proto.build_udp_frame(payload, frame_id, x, y, w, h, enc)
+        pace = self.caps.udp_pace if self.caps else 0
+        group, gap = pace & 0x0F, (pace >> 4) / 1000  # темп, который просит плата (CAPS.udp_pace)
         self._mark_sent(frame_id)
-        for f in frags:
+        for i, f in enumerate(frags):
+            if group and i and i % group == 0:
+                _pause(gap)
             self._sendto(f)
         return sum(len(f) for f in frags)
 
@@ -320,7 +334,7 @@ def discover(timeout=1.2):
     return sorted(found.items())
 
 
-def open_link(port=None, host=None):
+def open_link(port=None, host=None, baud=proto.SERIAL_BAUD):
     if host == "auto":
         devs = discover()
         if not devs:
@@ -329,4 +343,4 @@ def open_link(port=None, host=None):
         print(f"[host] найдена плата {host}: {devs[0][1].firmware}" + (f" (ещё {len(devs) - 1})" if len(devs) > 1 else ""))
     if host:
         return UdpLink(host)
-    return SerialLink(port)
+    return SerialLink(port, baud)

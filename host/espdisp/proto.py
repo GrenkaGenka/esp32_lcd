@@ -1,6 +1,7 @@
-"""Протокол ESPD v1 — пара к include/proto.h (менять синхронно!).
+"""Протокол ESPD v2 — пара к include/proto.h и web/espd.js (менять синхронно!).
 
-Пакет = заголовок (16 Б) + payload + CRC32 (zlib, little-endian, по заголовку и payload).
+Пакет = заголовок (24 Б) + payload + CRC32 (zlib, little-endian, по заголовку и payload).
+v2: x/y/w/h — 16 бит, len — 32 бита (дисплеи больше 255 px).
 На последовательном канале: COBS(пакет) + b"\\x00".
 """
 
@@ -9,7 +10,7 @@ import zlib
 from dataclasses import dataclass
 
 MAGIC = b"ED"
-VERSION = 1
+VERSION = 2
 
 HELLO, CAPS, FRAME, ACK, STATS, CONFIG, PING, PONG = range(1, 9)
 # Настройка Wi-Fi платы — только по USB
@@ -23,7 +24,7 @@ SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED = 0, 1, 2
 
-HDR = struct.Struct("<2sBBHBBBBBBBBH")  # 16 байт
+HDR = struct.Struct("<2sBBHBBHHHHBBHI")  # 24 байта
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 ACK_FMT = struct.Struct("<HBBI")
 STATS_FMT = struct.Struct("<IIIIIIIHH")
@@ -31,7 +32,7 @@ WIFI_SET_FMT = struct.Struct("<B33s65s")
 WIFI_STATUS_FMT = struct.Struct("<BBbB4sB3x33s")
 WIFI_SCAN_FMT = struct.Struct("<BBBbBB33s")
 
-assert HDR.size == 16
+assert HDR.size == 24
 assert (WIFI_SET_FMT.size, WIFI_STATUS_FMT.size, WIFI_SCAN_FMT.size) == (99, 45, 39)  # = static_assert в proto.h
 
 
@@ -58,6 +59,7 @@ class Caps:
     max_payload: int
     profile: str
     firmware: str
+    udp_pace: int = 0  # биты 0–3 — датаграмм подряд, 4–7 — пауза после группы, мс; 0 — без пауз
 
 
 @dataclass
@@ -156,12 +158,16 @@ def cobs_decode(enc: bytes):
 
 
 UDP_PORT = 5005
+# Скорость последовательного канала: UART-мост платы (ESP32 + CP2102: ESPD_UART_BAUD в platformio.ini).
+# USB Serial/JTAG (C6/C3) её не использует — работает с любой.
+SERIAL_BAUD = 921600
 UDP_FRAG = 1400  # payload фрагмента FRAME по UDP (все, кроме последнего)
 
 
 def build_raw(ptype, payload=b"", frame_id=0, x=0, y=0, w=0, h=0, enc=0, flags=0, frag_idx=0, frag_cnt=1) -> bytes:
     """Пакет без обрамления: hdr + payload + crc (для UDP — одна датаграмма)."""
-    hdr = HDR.pack(MAGIC, VERSION, ptype, frame_id & 0xFFFF, frag_idx, frag_cnt, x, y, w, h, enc, flags, len(payload))
+    hdr = HDR.pack(MAGIC, VERSION, ptype, frame_id & 0xFFFF, frag_idx, frag_cnt, x, y, w, h, enc, flags, 0,
+                   len(payload))
     body = hdr + payload
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
@@ -189,15 +195,15 @@ def parse(raw: bytes):
     body, crc = raw[:-4], struct.unpack("<I", raw[-4:])[0]
     if zlib.crc32(body) & 0xFFFFFFFF != crc:
         return None
-    magic, ver, ptype, fid, _fi, _fc, x, y, w, h, enc, flags, ln = HDR.unpack(body[: HDR.size])
+    magic, ver, ptype, fid, _fi, _fc, x, y, w, h, enc, flags, _res, ln = HDR.unpack(body[: HDR.size])
     if magic != MAGIC or ver != VERSION or HDR.size + ln != len(body):
         return None
     return Packet(ptype, fid, x, y, w, h, enc, flags, body[HDR.size :])
 
 
 def parse_caps(p: Packet) -> Caps:
-    w, h, rot, mask, bufs, _r, maxp, prof, fw = CAPS_FMT.unpack(p.payload[: CAPS_FMT.size])
-    return Caps(w, h, rot, mask, bufs, maxp, prof.split(b"\0")[0].decode(), fw.split(b"\0")[0].decode())
+    w, h, rot, mask, bufs, pace, maxp, prof, fw = CAPS_FMT.unpack(p.payload[: CAPS_FMT.size])
+    return Caps(w, h, rot, mask, bufs, maxp, prof.split(b"\0")[0].decode(), fw.split(b"\0")[0].decode(), pace)
 
 
 def parse_ack(p: Packet) -> Ack:

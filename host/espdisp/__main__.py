@@ -1,4 +1,4 @@
-"""Стриминг изображения с ПК на дисплей ESP32-C6.
+"""Стриминг изображения с ПК на дисплей ESP32 (C6/C3 по USB, ESP32 + CP2102 по UART, любая — по Wi-Fi).
 
 Что показывать (по умолчанию — главный монитор целиком):
   --list                         мониторы и окна
@@ -10,6 +10,7 @@
   python -m espdisp --port COM9 --window vlc --mode fill
   python -m espdisp --port COM9 --pick --mode fill
   python -m espdisp --port COM9 --source test --enc raw
+  python -m espdisp --port COM13 --baud 921600                       (ESP32 + CP2102, 3.5" 480x320)
   python -m espdisp --host espdisp.local --monitor 2 --rotate 0      (Wi-Fi, портрет)
   python -m espdisp --find                                           (платы в сети)
   python -m espdisp --host auto                                      (Wi-Fi, первая найденная плата)
@@ -19,6 +20,7 @@
 import argparse
 import sys
 
+from . import proto
 from .capture import open_source
 from .link import open_link
 from .screens import Target, list_monitors, list_windows, primary_monitor, set_dpi_aware
@@ -35,11 +37,28 @@ def print_list():
             print(f"  0x{hwnd:08X}  {proc:<24} {title[:70]}")
 
 
+def pick_aspect(dev, rotate):
+    """Пропорции рамки выбора — по экрану платы (CAPS); нет связи — 160x128."""
+    try:
+        caps = dev.connect()
+        if rotate is not None and caps.rotation != rotate:
+            caps = dev.config_rotation(rotate)
+        w, h = caps.width, caps.height
+    except (OSError, TimeoutError) as e:
+        print(f"[host] нет связи с платой ({e}) — рамка 160x128")
+        w, h = (128, 160) if rotate in (0, 2) else (160, 128)
+    finally:
+        dev.close()
+    return w / h
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     tgt = ap.add_mutually_exclusive_group()
     tgt.add_argument("--port", help="USB: COM-порт (Windows) или /dev/tty...")
     tgt.add_argument("--host", help="Wi-Fi: espdisp.local, IP или auto — найти плату в сети")
+    ap.add_argument("--baud", type=int, default=proto.SERIAL_BAUD,
+                    help=f"скорость UART платы (ESP32 + CP2102), по умолчанию {proto.SERIAL_BAUD}")
     ap.add_argument("--list", action="store_true", help="показать мониторы и окна и выйти")
     ap.add_argument("--find", action="store_true", help="найти платы в локальной сети и выйти")
     ap.add_argument("--source", default="dxcam" if sys.platform == "win32" else "mss",
@@ -52,7 +71,7 @@ def main():
     ap.add_argument("--mode", default="fit", choices=["fit", "fill", "stretch"],
                     help="fit — вписать с полями, fill — заполнить с обрезкой, stretch — растянуть")
     ap.add_argument("--rotate", type=int, choices=[0, 1, 2, 3],
-                    help="поворот дисплея: 1 — ландшафт (160x128, по умолчанию у профиля), 3 — ландшафт 180°, 0/2 — портрет")
+                    help="поворот дисплея: 1 — ландшафт (по умолчанию у профиля), 3 — ландшафт 180°, 0/2 — портрет")
     ap.add_argument("--enc", default="jpeg", choices=["raw", "jpeg"])
     ap.add_argument("--quality", type=int, default=95, help="стартовое и максимальное качество JPEG")
     ap.add_argument("--no-adaptive", action="store_true", help="не менять качество автоматически")
@@ -82,12 +101,13 @@ def main():
         ap.error("--window и --pick вместе не используются")
 
     region = tuple(int(v) for v in args.region.split(",")) if args.region else None
+    dev = open_link(args.port, args.host, args.baud)
     target = None
     if args.source in ("mss", "dxcam"):
         if args.pick:
             from .pick import pick_region
 
-            aspect = 128 / 160 if args.rotate in (0, 2) else 160 / 128
+            aspect = pick_aspect(dev, args.rotate)
             rect, mi = pick_region(args.monitor or primary_monitor(), aspect)
             if rect is None:
                 print("[host] отменено")
@@ -99,7 +119,6 @@ def main():
             target = Target(args.monitor, region, args.window, client=not args.window_frame)
         print(f"[host] захват: {target.describe()}")
     src = open_source(args.source, target)
-    dev = open_link(args.port, args.host)
     st = Streamer(dev, src, args.enc, args.quality, args.subsampling, args.fps, args.inflight, args.mode,
                   not args.no_adaptive, args.rotate)
     try:

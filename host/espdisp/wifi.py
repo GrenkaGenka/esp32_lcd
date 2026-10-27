@@ -47,10 +47,11 @@ def main():
     ap.add_argument("--password", help="пароль (лучше не указывать — спросит скрыто)")
     ap.add_argument("--open", action="store_true", help="открытая сеть без пароля")
     ap.add_argument("--timeout", type=float, default=20, help="сколько ждать подключения, с")
+    ap.add_argument("--baud", type=int, default=proto.SERIAL_BAUD, help="скорость UART платы (ESP32 + CP2102)")
     args = ap.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
-    dev = SerialLink(args.port)
+    dev = SerialLink(args.port, args.baud)
     try:
         caps = dev.connect()
         print(f"[wifi] плата {caps.firmware} на {args.port}")

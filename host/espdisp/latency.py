@@ -15,6 +15,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
+from . import proto
 from .capture import DxcamSource, MssSource
 from .screens import Target
 from .link import open_link
@@ -26,6 +27,7 @@ def main():
     tgt = ap.add_mutually_exclusive_group(required=True)
     tgt.add_argument("--port", help="USB: COM-порт (Windows) или /dev/tty...")
     tgt.add_argument("--host", help="Wi-Fi: espdisp.local или IP")
+    ap.add_argument("--baud", type=int, default=proto.SERIAL_BAUD, help="скорость UART платы (ESP32 + CP2102)")
     ap.add_argument("--enc", default="jpeg", choices=["raw", "jpeg"])
     ap.add_argument("--quality", type=int, default=95)
     ap.add_argument("--fps", type=float, default=30)
@@ -76,7 +78,7 @@ def main():
         except Exception as e:  # dxcam недоступен — запасной путь
             print(f"[latency] dxcam: {e}; использую mss")
             src = MssSource(Target(rect=(x, y, w, h)))
-        dev = open_link(args.port, args.host)
+        dev = open_link(args.port, args.host, args.baud)
         st = Streamer(dev, src, args.enc, args.quality, 2, args.fps, 2, "stretch", not args.no_adaptive)
         try:
             st.run(stop=stop)
