@@ -15,7 +15,8 @@ from . import proto
 
 
 class BaseLink:
-    expire_s = 0.5  # ACK старше считаем потерянным
+    expire_s = 0.5  # ACK старше считаем потерянным (нижняя граница, см. _expire)
+    EXPIRE_LAT_K = 2.5  # и не раньше, чем через 2.5 × средней задержки ACK
 
     def __init__(self):
         self.caps = None
@@ -23,6 +24,7 @@ class BaseLink:
         self.stats_t = 0.0
         self.inflight = {}  # frame_id -> время отправки
         self.acks = []  # (Ack, задержка от отправки, с; время прихода perf_counter)
+        self._lat = None  # средняя задержка ACK, с (EWMA) — для порога «ACK потерян»
         self.pongs = []
         self.bad = 0  # битых входящих пакетов
         self._lock = threading.Lock()
@@ -102,6 +104,8 @@ class BaseLink:
             with self._lock:
                 t = self.inflight.pop(ack.frame_id, None)
                 self.acks.append((ack, now - t if t else None, now))
+                if t and ack.status == proto.ACK_OK:
+                    self._lat = now - t if self._lat is None else 0.9 * self._lat + 0.1 * (now - t)
         elif pkt.type == proto.STATS:
             self.stats = proto.parse_stats(pkt)
             self.stats_t = time.perf_counter()
@@ -123,12 +127,18 @@ class BaseLink:
         while self._alive:
             now = time.perf_counter()
             with self._lock:
-                for fid in [f for f, t in self.inflight.items() if now - t > self.expire_s]:
+                expire = self._expire()
+                for fid in [f for f, t in self.inflight.items() if now - t > expire]:
                     del self.inflight[fid]
                 if len(self.inflight) < window:
                     return True
             time.sleep(0.0005)
         return False
+
+    def _expire(self):
+        """Порог «ACK потерян». Медленной плате (ESP32 + 480x320: ACK ~200 мс) фиксированных 250 мс мало:
+        хост досылал кадры, которые плата не успевала принять, — лавина сбросов и потерь UDP."""
+        return max(self.expire_s, self.EXPIRE_LAT_K * self._lat) if self._lat else self.expire_s
 
     def _mark_sent(self, frame_id):
         with self._lock:

@@ -182,8 +182,12 @@ class BaseLink {
     this.inflight = new Map();  // frameId -> время отправки
     this.acks = [];             // {ack, lat (мс от отправки), at (время прихода)}
     this.alive = false;
-    this.expireMs = 500;
+    this.expireMs = 500;  // ACK старше считаем потерянным (нижняя граница, см. _expire)
+    this.latMs = null;    // средняя задержка ACK (EWMA)
   }
+
+  /** Порог «ACK потерян»: не меньше 2.5 × средней задержки ACK — как _expire в host/espdisp/link.py. */
+  _expire() { return this.latMs ? Math.max(this.expireMs, 2.5 * this.latMs) : this.expireMs; }
 
   /** После открытия канала: HELLO до ответа CAPS. */
   async _hello(timeoutMs) {
@@ -215,10 +219,11 @@ class BaseLink {
   async waitWindow(window) {
     while (this.alive) {
       const now = performance.now();
-      for (const [fid, t] of this.inflight) if (now - t > this.expireMs) this.inflight.delete(fid);
+      const expire = this._expire();
+      for (const [fid, t] of this.inflight) if (now - t > expire) this.inflight.delete(fid);
       if (this.inflight.size < window) return true;
       // ждём ACK событием; таймер — только чтобы списать потерянный ACK
-      await new Promise((r) => { this._ackWake = r; setTimeout(r, this.expireMs / 4); });
+      await new Promise((r) => { this._ackWake = r; setTimeout(r, expire / 4); });
     }
     return false;
   }
@@ -271,6 +276,7 @@ class BaseLink {
       this.inflight.delete(ack.frameId);
       const at = performance.now();
       this.acks.push({ ack, lat: t ? at - t : null, at });
+      if (t && ack.status === ACK_OK) this.latMs = this.latMs == null ? at - t : 0.9 * this.latMs + 0.1 * (at - t);
       this._ackWake?.();
     } else if (pkt.type === WIFI_STATUS) {
       this.wifi = parseWifiStatus(pkt.payload);
