@@ -121,12 +121,18 @@
           <option value="fill">fill — заполнить, обрезать</option>
           <option value="stretch">stretch — растянуть</option>
         </select></label>
-      <label>Поворот
+      <label>Ориентация
         <select id="rot">
           <option value="1">ландшафт</option>
           <option value="3">ландшафт 180°</option>
           <option value="0">портрет</option>
           <option value="2">портрет 180°</option>
+        </select></label>
+      <label title="Кадр сжимается на ПК и передаётся меньше экрана; плата растягивает его на весь экран — меньше байт и декода, выше fps">Разрешение
+        <select id="scale">
+          <option value="0">максимальное</option>
+          <option value="1">в 2 раза меньше</option>
+          <option value="2">в 4 раза меньше</option>
         </select></label>
       <label>Кадров/с <input id="fps" type="number" min="1" max="60" value="30"></label>
       <label>Качество JPEG <span><input id="q" type="range" min="40" max="95" value="92"> <b id="qv">92</b></span></label>
@@ -226,7 +232,19 @@ function applyCaps(c) {
     const r = +o.value, [w, h] = (r & 1) === (c.rotation & 1) ? [c.width, c.height] : [c.height, c.width];
     o.textContent = `${w >= h ? "ландшафт" : "портрет"}${r >= 2 ? " 180°" : ""} ${w}×${h}`;
   }
+  // Растяжение кадра на плате — с прошивки 0.5 (FRAME.flags); старая нарисовала бы кадр маленьким в углу
+  const scaleOk = !/^espdisp 0\.[0-4]\b/.test(c.firmware);
+  const names = ["максимальное", "в 2 раза меньше", "в 4 раза меньше"];
+  for (const o of $("scale").options) {
+    const s = +o.value;
+    o.textContent = `${c.width >> s}×${c.height >> s} — ${names[s]}`;
+    o.disabled = s > 0 && !scaleOk;
+  }
+  if ($("scale").selectedOptions[0]?.disabled) $("scale").value = "0";
 }
+
+// Сжатие кадра: 0 — экран платы 1:1, 1 — вдвое, 2 — вчетверо (плата растягивает обратно)
+const scaleShift = () => Math.min(espd.FRAME_SCALE_MAX, +$("scale").value || 0);
 
 // Плата сменила поворот (ответ на CONFIG или CAPS, пришедший позже ожидания)
 function onRotated(c) {
@@ -647,7 +665,8 @@ function downscale(srcEl, sx, sy, sw, sh, dw, dh) {
 // а в фоновой вкладке она случается ~1 раз в секунду (кодирование 1000 мс вместо единиц).
 let work = null, wctx = null;
 function renderFrame() {
-  const W = out.width, H = out.height;
+  // Кадр — экран платы, уменьшенный в 2^s раз (плата растянет его обратно)
+  const s = scaleShift(), W = out.width >> s, H = out.height >> s;
   if (!work || work.width !== W || work.height !== H) {
     work = new OffscreenCanvas(W, H);
     wctx = work.getContext("2d", { willReadFrequently: true });
@@ -669,6 +688,7 @@ function renderFrame() {
   wctx.imageSmoothingQuality = "high";
   const d = downscale(latest || video, sx, sy, sw, sh, dw, dh);
   wctx.drawImage(d.src, d.x, d.y, d.w, d.h, dx, dy, dw, dh);
+  return s;
 }
 
 // ---------- цикл трансляции ----------
@@ -727,7 +747,7 @@ async function start() {
     if (link.caps && link.caps !== caps) onRotated(link.caps);
     newFrame = false;
     const t0 = performance.now();
-    renderFrame();
+    const s = renderFrame();
     const w = work.width, h = work.height;
     const tr = performance.now();
     const { jpeg, ms: encMs } = await encodeJpeg(quality);
@@ -737,14 +757,16 @@ async function start() {
     if (!(await link.waitWindow(2))) continue;
     const t2 = performance.now();
     // поворот мог смениться, пока кадр кодировался — такой кадр не шлём
-    if (w !== caps.width || h !== caps.height) continue;
-    try { acc.bytes += await link.sendFrame(fid, payload, w, h, espd.ENC_JPEG); }
+    if (w !== caps.width >> s || h !== caps.height >> s) continue;
+    try { acc.bytes += await link.sendFrame(fid, payload, w, h, espd.ENC_JPEG, s); }
     catch (e) { log(`отправка: ${e.message}`); continue; }
     const t3 = performance.now();
     capT.set(fid, t0);
     fid = (fid + 1) & 0xffff;
     lastSend = t0;
-    outCtx.drawImage(work, 0, 0);  // превью — после отправки, вне критического пути
+    // превью — после отправки, вне критического пути; уменьшенный кадр растянут без сглаживания, как на плате
+    outCtx.imageSmoothingEnabled = false;
+    outCtx.drawImage(work, 0, 0, out.width, out.height);
     acc.sent++; acc.render += tr - t0; acc.enc += t1 - tr; acc.encW += encMs; acc.wait += t2 - t1; acc.send += t3 - t2;
   }
 }
@@ -764,7 +786,8 @@ function report(dt, acc, capT) {
   const k = Math.max(acc.sent, 1);
   const s = link.stats;
   $("stats").textContent =
-    `отправлено ${(acc.sent * 1000 / dt).toFixed(1)} fps, ${(acc.bytes / dt * 1000 / 1024).toFixed(0)} КБ/с, q${quality}\n` +
+    `отправлено ${(acc.sent * 1000 / dt).toFixed(1)} fps, ${(acc.bytes / dt * 1000 / 1024).toFixed(0)} КБ/с, q${quality}` +
+    (work ? `, кадр ${work.width}×${work.height}` : "") + (acc.sent ? ` ~${(acc.bytes / acc.sent / 1024).toFixed(1)} КБ` : "") + "\n" +
     `ACK ${ackFps.toFixed(1)} fps, сброшено ${acks.length - ok.length}, канал занят ${(busy * 100).toFixed(0)}%\n` +
     `задержка ~${avg(e2e).toFixed(0)} мс (до ACK), декод ${avg(ok.map((a) => a.ack.decodeUs / 1000)).toFixed(1)} мс\n` +
     `область: ${describe(region)}\n` +
@@ -868,6 +891,8 @@ $("rot").onchange = async () => {
   if (c !== caps) onRotated(c);
 };
 $("mode").onchange = () => { newFrame = true; };
+$("scale").value = store.get("scale") || "0";
+$("scale").onchange = () => { store.set("scale", $("scale").value); newFrame = true; };
 </script>
 </body>
 </html>

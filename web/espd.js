@@ -11,6 +11,8 @@ export const WIFI_STATE_NAMES = ["сеть не задана", "подключе
   "связь потеряна, переподключение"];
 export const WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "задана по USB"];
 export const ENC_RAW565 = 0, ENC_JPEG = 1;
+// FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
+export const FRAME_SCALE_MASK = 0x03, FRAME_SCALE_MAX = 2;
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
 // Скорость serial: UART-мост платы (ESP32 + CP2102, ESPD_UART_BAUD); USB Serial/JTAG (C6/C3) её не использует
 export const SERIAL_BAUD = 921600;
@@ -320,8 +322,8 @@ export class SerialLink extends BaseLink {
 
   sendPacket(type, payload, opts) { return this.send(build(type, payload, opts)); }
 
-  async sendFrame(frameId, payload, w, h, enc) {
-    const pkt = build(FRAME, payload, { frameId, w, h, enc });
+  async sendFrame(frameId, payload, w, h, enc, flags = 0) {
+    const pkt = build(FRAME, payload, { frameId, w, h, enc, flags });
     this.inflight.set(frameId & 0xffff, performance.now());
     await this.send(pkt);
     return pkt.length;
@@ -410,7 +412,7 @@ export class WsLink extends BaseLink {
 
   sendPacket(type, payload, opts) { return this.sendRaw(buildRaw(type, payload, opts)); }
 
-  async sendFrame(frameId, payload, w, h, enc) {
+  async sendFrame(frameId, payload, w, h, enc, flags = 0) {
     const cnt = Math.max(1, Math.ceil(payload.length / UDP_FRAG));
     if (cnt > 255) throw new Error("кадр слишком велик для UDP");
     this.inflight.set(frameId & 0xffff, performance.now());
@@ -418,7 +420,7 @@ export class WsLink extends BaseLink {
     let n = 0;
     for (let i = 0; i < cnt; i++) {
       if (group && i && i % group === 0) await new Promise((r) => setTimeout(r, gapMs));
-      const pkt = buildRaw(FRAME, payload.subarray(i * UDP_FRAG, (i + 1) * UDP_FRAG), { frameId, w, h, enc, fragIdx: i, fragCnt: cnt });
+      const pkt = buildRaw(FRAME, payload.subarray(i * UDP_FRAG, (i + 1) * UDP_FRAG), { frameId, w, h, enc, flags, fragIdx: i, fragCnt: cnt });
       await this.sendRaw(pkt);
       n += pkt.length;
     }

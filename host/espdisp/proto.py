@@ -22,6 +22,8 @@ WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "
 WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "NVS (задана по USB)"]
 SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
+# FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
+FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED = 0, 1, 2
 
 HDR = struct.Struct("<2sBBHBBHHHHBBHI")  # 24 байта
@@ -177,13 +179,13 @@ def build(ptype, payload=b"", frame_id=0, x=0, y=0, w=0, h=0, enc=0, flags=0) ->
     return cobs_encode(build_raw(ptype, payload, frame_id, x, y, w, h, enc, flags)) + b"\x00"
 
 
-def build_udp_frame(payload, frame_id, x, y, w, h, enc):
+def build_udp_frame(payload, frame_id, x, y, w, h, enc, flags=0):
     """FRAME, порезанный на датаграммы по UDP_FRAG байт payload."""
     cnt = max(1, -(-len(payload) // UDP_FRAG))
     if cnt > 255:
         raise ValueError("кадр слишком велик для UDP")
     return [
-        build_raw(FRAME, payload[i * UDP_FRAG : (i + 1) * UDP_FRAG], frame_id, x, y, w, h, enc, 0, i, cnt)
+        build_raw(FRAME, payload[i * UDP_FRAG : (i + 1) * UDP_FRAG], frame_id, x, y, w, h, enc, flags, i, cnt)
         for i in range(cnt)
     ]
 
