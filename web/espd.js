@@ -432,13 +432,19 @@ export class WsLink extends BaseLink {
   }
 }
 
-/** Адаптивное качество — копия host/espdisp/adapt.py (q в 0..100). */
+/** Адаптивное качество — копия host/espdisp/adapt.py (q в 0..100).
+ *  devLoad — ACK fps × среднее время декода, с: при упоре в плату q не снижается. */
 export class AdaptiveQuality {
-  constructor(target, qStart = 92, qMin = 40, qMax = 92, busyHi = 0.85, busyLo = 0.6, calmSecs = 3) {
-    Object.assign(this, { target, q: qStart, qMin, qMax, busyHi, busyLo, calmSecs, calm: 0 });
+  constructor(target, qStart = 92, qMin = 40, qMax = 92, busyHi = 0.85, busyLo = 0.6, calmSecs = 3, devHi = 0.85) {
+    Object.assign(this, { target, q: qStart, qMin, qMax, busyHi, busyLo, calmSecs, devHi, calm: 0 });
   }
-  update(ackedFps, busy) {
+  update(ackedFps, busy, devLoad = 0, send = null) {
     if (ackedFps === 0) { this.calm = 0; return this.q; }
+    if (devLoad >= this.devHi) {
+      this.calm = (send ?? busy) < this.busyLo ? this.calm + 1 : 0;
+      if (this.calm >= this.calmSecs && this.q < this.qMax) this.q = Math.min(this.qMax, this.q + 2);
+      return this.q;
+    }
     const behind = this.target > 0 && ackedFps < 0.9 * this.target;
     if (busy > this.busyHi || (behind && busy > this.busyLo)) {
       const step = this.target && ackedFps < 0.7 * this.target ? 10 : 5;

@@ -173,4 +173,5 @@ class Streamer:
             + (f" | dev {s.fps:4.1f} fps crc {s.crc_errors} frm {s.framing_errors} udp_lost {s.udp_lost}" if s else "")
         )
         if self.ctl:
-            self.quality = self.ctl.update(ack_fps, busy)
+            self.quality = self.ctl.update(ack_fps, busy, dev_load=ack_fps * row["dec_ms"] / 1000,
+                                           send=acc["send"] / dt)

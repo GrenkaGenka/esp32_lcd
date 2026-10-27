@@ -36,6 +36,28 @@ class AdaptTest(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(c.update(acked_fps=0, busy=0.97), 95)
 
+    def test_device_bound_does_not_lower(self):
+        # упор в декод на плате (ESP32 + 480x320, ~100 мс/кадр): окно забито, но снижать q бесполезно
+        c = AdaptiveQuality(30, q_start=95)
+        for _ in range(5):
+            self.assertEqual(c.update(acked_fps=9.0, busy=0.97, dev_load=0.95, send=0.95), 95)
+
+    def test_channel_bound_still_lowers(self):
+        # тот же busy, но плата простаивает (UART, q95: 3.7 fps × 110 мс) — упор в канал
+        c = AdaptiveQuality(30, q_start=95)
+        self.assertEqual(c.update(acked_fps=3.7, busy=0.98, dev_load=0.41, send=0.98), 85)
+
+    def test_device_bound_recovers_when_channel_idle(self):
+        # Wi-Fi: после провала q снижен, плата снова загружена, отправка занимает мало — q возвращается
+        c = AdaptiveQuality(30, q_start=95)
+        c.q = 60
+        qs = [c.update(acked_fps=9.5, busy=0.95, dev_load=0.95, send=0.2) for _ in range(5)]
+        self.assertEqual(qs, [60, 60, 62, 64, 66])
+        # UART: канал тоже на пределе — держать
+        c.q = 60
+        for _ in range(5):
+            self.assertEqual(c.update(acked_fps=9.5, busy=0.95, dev_load=0.95, send=0.95), 60)
+
     def test_limits(self):
         c = AdaptiveQuality(30, q_start=45, q_min=40)
         for _ in range(5):

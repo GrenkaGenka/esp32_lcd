@@ -745,7 +745,8 @@ function report(dt, acc, capT) {
     `масштаб ${(acc.render / k).toFixed(1)} мс, JPEG ${(acc.enc / k).toFixed(1)} мс (в Worker ${(acc.encW / k).toFixed(1)}), отправка ${(acc.send / k).toFixed(1)} мс, без изменений ${acc.idle}\n` +
     (s ? `плата: ${s.fps.toFixed(1)} fps, CRC ${s.crcErrors}${link.kind === "wifi" ? `, потеряно UDP ${s.udpLost}` : ""}, heap ${(s.freeHeap / 1024).toFixed(0)} КБ` : "");
   setStatus(running ? `идёт: ${ackFps.toFixed(0)} fps · ${linkLabel()}` : `плата: ${caps.width}×${caps.height} · ${linkLabel()}`, "ok");
-  if (ctl) quality = ctl.update(ackFps, busy);
+  const devLoad = ackFps * avg(ok.map((a) => a.ack.decodeUs)) / 1e6;  // загрузка платы декодом + выводом
+  if (ctl) quality = ctl.update(ackFps, busy, devLoad, acc.send / dt);
 }
 
 // ---------- Wi-Fi платы ----------
