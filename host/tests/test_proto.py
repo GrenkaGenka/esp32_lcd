@@ -155,11 +155,6 @@ class WifiProtoTest(unittest.TestCase):
         r = proto.parse_scan_result(proto.parse(proto.build_raw(proto.WIFI_SCAN_RESULT, raw)))
         self.assertEqual((r.index, r.count, r.rssi, r.channel, r.secure, r.ssid), (2, 3, -70, 11, True, "Сеть"))
 
-    def test_input_parse(self):
-        raw = proto.INPUT_FMT.pack(4095, 17, proto.BTN_SW)
-        self.assertEqual(len(raw), 6)
-        self.assertEqual(proto.parse_input(proto.parse(proto.build_raw(proto.INPUT, raw))), (4095, 17, proto.BTN_SW))
-
 
 if __name__ == "__main__":
     unittest.main()

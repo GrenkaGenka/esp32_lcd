@@ -40,7 +40,6 @@
 #define HAVE_WIFI 0
 #endif
 
-#include "board_pins.h"
 #include "display/lgfx_st7735.hpp"
 #include "proto.h"
 #include "proto/cobs.h"
@@ -76,7 +75,6 @@ struct Route {
   uint16_t port;
 };
 static const Route USB_ROUTE = {ROUTE_USB, 0, 0};
-static std::atomic<uint32_t> s_usbSeenMs{0};  // когда по USB в последний раз пришёл валидный пакет
 static Route s_bufRoute[NUM_BUFS];   // откуда пришёл кадр в буфере — туда и ACK
 static Route s_configRoute = USB_ROUTE;  // кому слать CAPS после смены поворота
 
@@ -294,7 +292,6 @@ static void rxTask(void *) {
         s_cnt.crcErr++;
         continue;
       }
-      s_usbSeenMs = millis();
       const EspdHdr *h = (const EspdHdr *)p;
       if (h->type == ESPD_FRAME) {
         pushFrame(cur, USB_ROUTE);
@@ -701,51 +698,6 @@ static void renderTask(void *) {
   }
 }
 
-// ---------- Джойстик ----------
-// Читает стик (ADC1) и кнопку, шлёт сырые значения пакетом INPUT: при изменении (не чаще 50 Гц) и раз в 200 мс.
-// Калибровка центра, мёртвая зона и раскладка клавиш — на стороне ПК. Слушателю: USB — если хост писал
-// за последние 5 с (иначе запись в FIFO ждёт таймаут), Wi-Fi — тому же пиру, что получает STATS.
-
-static constexpr int JOY_DELTA = 12;  // шум АЦП после усреднения ~±3, порог — 12 отсчётов из 4096
-
-static uint16_t joyRead(int pin) {
-  uint32_t s = 0;
-  for (int i = 0; i < 8; i++) s += analogRead(pin);
-  return s / 8;
-}
-
-static void joyTask(void *) {
-  pinMode(PIN_JOY_SW, INPUT_PULLUP);
-  analogReadResolution(12);
-  analogSetPinAttenuation(PIN_JOY_X, ADC_11db);  // до ~3,1 В: весь диапазон стика на 3V3
-  analogSetPinAttenuation(PIN_JOY_Y, ADC_11db);
-  EspdInput last = {};
-  uint32_t lastSent = 0;
-  bool sw = false, swPrev = false;  // подавление дребезга: состояние принимаем после двух одинаковых чтений
-  for (;;) {
-    bool raw = digitalRead(PIN_JOY_SW) == LOW;
-    if (raw == swPrev) sw = raw;
-    swPrev = raw;
-
-    EspdInput in = {};
-    in.x = joyRead(PIN_JOY_X);
-    in.y = joyRead(PIN_JOY_Y);
-    in.buttons = sw ? ESPD_BTN_SW : 0;
-    uint32_t now = millis();
-    bool changed = abs((int)in.x - last.x) >= JOY_DELTA || abs((int)in.y - last.y) >= JOY_DELTA ||
-                   in.buttons != last.buttons;
-    if ((changed && now - lastSent >= 20) || now - lastSent >= 200) {
-      if (now - s_usbSeenMs < 5000) sendPacket(USB_ROUTE, ESPD_INPUT, 0, &in, sizeof(in));
-#if HAVE_WIFI
-      if (s_udpPeer.ip && now - s_udpPeerSeenMs < 5000) sendPacket(s_udpPeer, ESPD_INPUT, 0, &in, sizeof(in));
-#endif
-      last = in;
-      lastSent = now;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-}
-
 // ---------- Старт ----------
 
 static int uartVprintf(const char *fmt, va_list ap) {
@@ -781,7 +733,6 @@ void setup() {
   }
   xTaskCreate(rxTask, "rx", 4096, nullptr, 5, nullptr);
   xTaskCreate(renderTask, "render", 6144, nullptr, 4, nullptr);
-  xTaskCreate(joyTask, "joy", 3072, nullptr, 3, nullptr);
 #if HAVE_WIFI
   s_wifiQ = xQueueCreate(4, sizeof(WifiCmd));
   xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
