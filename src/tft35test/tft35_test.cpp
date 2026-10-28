@@ -2,8 +2,8 @@
 // Тест 3.5" 320×480 (8 бит 8080) на ESP32-WROOM-32 DevKit — подключение см. docs/tft35_esp32.md
 // Логи и команды — Serial (UART0 / CP2102, тот же порт, что и для прошивки), 115200
 // Команды: help | info | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1>
-//          panel <ili9486|ili9488|st7796|hx8357d|ili9481> | clk <МГц> | bench [МГц] | anim <кадров> | tour | scan
-// panel/inv/rgb/rot/clk сохраняются в NVS; panel перезапускает плату (контроллер выбирается при старте).
+//          panel <ili9486|ili9488|st7796|hx8357d|ili9481> | clk <МГц> | bench [МГц] | drv <0..3> | anim <кадров> | tour | scan
+// panel/inv/rgb/rot/clk/drv сохраняются в NVS; panel перезапускает плату (контроллер выбирается при старте).
 // bench — частоты только до рабочей (или до указанной): выше экран может сбиться.
 // scan — перебор: ногодрыг GPIO без библиотеки, затем все контроллеры LovyanGFX (каждый — с перезагрузки).
 // bb [мкс] — ногодрыг по кругу (с паузой на каждом шаге записи); pins — линии по одной в 3.3 V для мультиметра.
@@ -14,6 +14,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
+#include <driver/gpio.h>
 
 #include "display/lgfx_tft35.hpp"
 #include "bitbang8080.h"
@@ -135,13 +136,13 @@ static void drawCaption(const char *l1, const char *l2) {
 // Рабочая частота шины (NVS "clk", команда clk)
 static uint32_t s_busHz = TFT35_BUS_HZ;
 
-// I2S в режиме LCD: 80 МГц / делитель — 20, 16, 13.3, 10, 8 МГц.
+// I2S в режиме LCD: 80 МГц / делитель — 26.67, 20, 16, 13.33, 10, 8 МГц.
 // Только до maxHz: выше рабочей частоты экран может сбиться (байт данных примет за команду)
 static void runBench(uint32_t maxHz) {
-  static const uint32_t freqs[] = {8000000, 10000000, 13333333, 16000000, 20000000};
+  static const uint32_t freqs[] = {8000000, 10000000, 13333333, 16000000, 20000000, 26666667};
   const uint32_t bytes = (uint32_t)W() * H() * 2;
   Serial.printf("[bench] кадр %dx%d = %u Б, частоты до %.2f МГц; fill — заливка цветом, image — кадр полосами\n",
-                W(), H(), (unsigned)bytes, maxHz / 1e6);
+                W(), H(), (unsigned)bytes, tft35RealBusHz(maxHz) / 1e6);
   Serial.println("[bench] bus_MHz | fill_ms | fill_fps | image_ms | image_fps | image_MB/s");
   for (uint32_t f : freqs) {
     if (f > maxHz) break;
@@ -159,11 +160,11 @@ static void runBench(uint32_t maxHz) {
       tft->endWrite();
     }
     float img_us = (esp_timer_get_time() - t0) / (float)iters;
-    Serial.printf("[bench] %7.2f | %7.1f | %8.1f | %8.1f | %9.1f | %10.2f\n", f / 1e6, fill_us / 1e3,
+    Serial.printf("[bench] %7.2f | %7.1f | %8.1f | %8.1f | %9.1f | %10.2f\n", tft35RealBusHz(f) / 1e6, fill_us / 1e3,
                   1e6 / fill_us, img_us / 1e3, 1e6 / img_us, bytes / img_us);
   }
   tft->setBusClock(s_busHz);
-  Serial.printf("[bench] done, частота возвращена на %.2f МГц\n", s_busHz / 1e6);
+  Serial.printf("[bench] done, частота возвращена на %.2f МГц\n", tft35RealBusHz(s_busHz) / 1e6);
 }
 
 // Анимация: реальный fps «генерация полосы + вывод»
@@ -306,9 +307,18 @@ static void runPins() {
 
 // ---------- Команды ----------
 
+// Сила выхода линий шины (данные, WR, RS, CS): слабее — мягче фронты и меньше звона на проводах
+static uint8_t s_drive = GPIO_DRIVE_CAP_DEFAULT;
+static void setDrive(int cap) {
+  s_drive = (uint8_t)constrain(cap, 0, 3);
+  static const int8_t pins[] = {PIN_LCD_D0, PIN_LCD_D1, PIN_LCD_D2, PIN_LCD_D3, PIN_LCD_D4, PIN_LCD_D5,
+                                PIN_LCD_D6, PIN_LCD_D7, PIN_LCD_WR, PIN_LCD_RS, PIN_LCD_CS};
+  for (int8_t p : pins) gpio_set_drive_capability((gpio_num_t)p, (gpio_drive_cap_t)s_drive);
+}
+
 static void printInfo() {
-  Serial.printf("[info] panel=%s rot=%d %dx%d bus=%.2f МГц inv=%d rgb=%d heap=%u (largest %u)\n", tft->kindName(),
-                tft->getRotation(), W(), H(), tft->busClock() / 1e6, prefs.getBool("inv", false), tft->rgbOrder(),
+  Serial.printf("[info] panel=%s rot=%d %dx%d bus=%.2f МГц drv=%u inv=%d rgb=%d heap=%u (largest %u)\n", tft->kindName(),
+                tft->getRotation(), W(), H(), tft35RealBusHz(tft->busClock()) / 1e6, s_drive, prefs.getBool("inv", false), tft->rgbOrder(),
                 (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
@@ -349,9 +359,14 @@ static void handle(String line) {
     s_busHz = (uint32_t)(arg.toFloat() * 1e6f);
     tft->setBusClock(s_busHz);
     prefs.putUInt("clk", s_busHz);
-    Serial.printf("[clk] %.2f МГц, сохранено (I2S: 80 МГц / целый делитель, максимум 20)\n", s_busHz / 1e6);
+    Serial.printf("[clk] %.2f МГц, сохранено (I2S: 80 МГц / целый делитель, максимум 26.67)\n",
+                  tft35RealBusHz(s_busHz) / 1e6);
   } else if (cmd == "bench") runBench(arg.length() ? (uint32_t)(arg.toFloat() * 1e6f) : s_busHz);
-  else if (cmd == "anim") runAnim(arg.length() ? arg.toInt() : 100);
+  else if (cmd == "drv") {
+    setDrive(arg.toInt());
+    prefs.putUChar("drv", s_drive);
+    Serial.printf("[drv] сила выхода шины %u (0 — слабее, 3 — сильнее; по умолчанию 2), сохранено\n", s_drive);
+  } else if (cmd == "anim") runAnim(arg.length() ? arg.toInt() : 100);
   else if (cmd == "tour") runTour();
   else if (cmd == "bb") runBitbang(arg.length() ? arg.toInt() : 0);
   else if (cmd == "pins") runPins();
@@ -364,7 +379,7 @@ static void handle(String line) {
   }
   else
     Serial.println("cmd: info | bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | "
-                   "panel ili9486|ili9488|st7796|hx8357d|ili9481 | clk MHz | bench [MHz] | anim N | tour | scan | "
+                   "panel ili9486|ili9488|st7796|hx8357d|ili9481 | clk MHz | bench [MHz] | drv 0..3 | anim N | tour | scan | "
                    "bb [мкс] | pins | reboot");
 }
 
@@ -378,7 +393,7 @@ void setup() {
   tft = new LGFX_TFT35((Tft35Panel)kind, prefs.getBool("rgb", false));
   s_busHz = prefs.getUInt("clk", TFT35_BUS_HZ);
   tft->setBusClock(s_busHz);
-  Serial.printf("\n=== TFT35TEST panel=%s bus=%.2fMHz ===\n", tft->kindName(), s_busHz / 1e6);
+  Serial.printf("\n=== TFT35TEST panel=%s bus=%.2fMHz ===\n", tft->kindName(), tft35RealBusHz(s_busHz) / 1e6);
 
   band = (lgfx::swap565_t *)heap_caps_malloc(MAX_W * BAND_ROWS * sizeof(lgfx::swap565_t), MALLOC_CAP_DMA);
   if (!band) {
@@ -391,6 +406,7 @@ void setup() {
   }
   tft->invertDisplay(prefs.getBool("inv", false));
   tft->setRotation(prefs.getUChar("rot", 1));  // 1 — альбомная 480×320
+  setDrive(prefs.getUChar("drv", GPIO_DRIVE_CAP_DEFAULT));
   printInfo();
 
   drawBars();
