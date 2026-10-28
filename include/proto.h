@@ -38,6 +38,9 @@ enum EspdType : uint8_t {
 enum EspdEnc : uint8_t {
   ESPD_ENC_RAW565 = 0,  // RGB565 big-endian, w*h*2 байт
   ESPD_ENC_JPEG = 1,    // baseline JPEG ровно w×h
+  // Два baseline JPEG шириной w (верх и низ, высоты в сумме h): [u32 LE длина верхнего][верхний][нижний].
+  // Плата с двумя ядрами декодирует их параллельно (прошивка 0.6+, CAPS.enc_mask)
+  ESPD_ENC_JPEG_SPLIT = 2,
 };
 
 enum EspdAckStatus : uint8_t {

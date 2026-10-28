@@ -22,6 +22,9 @@ WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "
 WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "NVS (задана по USB)"]
 SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
+# Два JPEG шириной w (верх и низ): [u32 LE длина верхнего][верхний][нижний]; плата с двумя ядрами декодирует
+# их параллельно (прошивка 0.6+, CAPS.enc_mask)
+ENC_JPEG_SPLIT = 2
 # FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED = 0, 1, 2

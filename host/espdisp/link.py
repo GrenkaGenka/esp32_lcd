@@ -192,8 +192,8 @@ class SerialLink(BaseLink):
     def send_packet(self, ptype, payload=b"", frame_id=0):
         self.send(proto.build(ptype, payload, frame_id))
 
-    def send_frame(self, frame_id, payload, w, h, enc, x=0, y=0):
-        pkt = proto.build(proto.FRAME, payload, frame_id, x, y, w, h, enc)
+    def send_frame(self, frame_id, payload, w, h, enc, x=0, y=0, flags=0):
+        pkt = proto.build(proto.FRAME, payload, frame_id, x, y, w, h, enc, flags)
         self._mark_sent(frame_id)
         self.send(pkt)
         return len(pkt)
@@ -265,8 +265,8 @@ class UdpLink(BaseLink):
     def send_packet(self, ptype, payload=b"", frame_id=0):
         self._sendto(proto.build_raw(ptype, payload, frame_id))
 
-    def send_frame(self, frame_id, payload, w, h, enc, x=0, y=0):
-        frags = proto.build_udp_frame(payload, frame_id, x, y, w, h, enc)
+    def send_frame(self, frame_id, payload, w, h, enc, x=0, y=0, flags=0):
+        frags = proto.build_udp_frame(payload, frame_id, x, y, w, h, enc, flags)
         pace = self.caps.udp_pace if self.caps else 0
         group, gap = pace & 0x0F, (pace >> 4) / 1000  # темп, который просит плата (CAPS.udp_pace)
         self._mark_sent(frame_id)

@@ -15,6 +15,8 @@ python -m espdisp --port COM13 --pick                        # рамка мыш
 python -m espdisp --port COM13 --window vlc --mode fill      # окно: часть заголовка, процесс или hwnd 0x...
 python -m espdisp --port COM13 --window chrome --region 0,80,1440,960   # область внутри окна
 python -m espdisp --port COM13 --rotate 0                    # портрет
+python -m espdisp --port COM13 --scale 2                     # кадр 240×160, плата растягивает ×2 (меньше байт и декода)
+python -m espdisp --host espdisp.local --split               # кадр двумя JPEG: декод на двух ядрах (по UART — медленнее)
 ```
 
 | Режим `--mode` | Что делает | Когда |

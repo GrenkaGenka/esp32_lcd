@@ -10,8 +10,9 @@
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
 // render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + ping-pong DMA -> ACK тем же маршрутом
 //   Два ядра (ESP32): render_task на ядре 1 только декодирует в ping-pong половины буфера JPEGDEC;
-//   out_task (2, ядро 0) выводит их на шину и шлёт ACK. Вывод на I2S-шину 8080 у LovyanGFX не асинхронный
-//   (CPU ждёт каждую 128-байтную порцию DMA), поэтому на одном ядре декод и вывод складывались (~60 + ~40 мс)
+//   out_task (2, ядро 0) выводит их на шину и шлёт ACK. Шилд 3.5": вывод — свой DMA (display/tft35_dma.hpp,
+//   ~7 мс ЦП на кадр); у LovyanGFX ЦП ждал каждую 128-байтную порцию (~37 мс на кадр).
+//   Кадр из двух JPEG (ESPD_ENC_JPEG_SPLIT): верх декодирует render_task (ядро 1), низ — dec_task (1, ядро 0)
 // wifi_task (2):     сеть из NVS (задаётся по USB: WIFI_SET) или include/secrets.h; поиск сетей; переподключение
 // Буферы: ESPD_NUM_BUFS приёмных по ESPD_BUF_PAYLOAD (serial держит 1, сборка UDP 1, render 1, свежий кадр
 // в очереди 1); CAPS.max_payload = размер буфера — больший кадр ПК сжимает сильнее. -DESPD_NO_WIFI — без Wi-Fi.
@@ -54,7 +55,9 @@
 #if defined(ESPD_BOARD_ESP32_TFT35)
 #include "board_pins_esp32.h"
 #include "display/lgfx_tft35.hpp"
+#include "display/tft35_dma.hpp"
 #include "transport/uart_link.h"
+#define USE_TFT35_DMA 1
 namespace Link = UartLink;
 static LGFX_TFT35 tft(Tft35Panel::ILI9486);
 static const char *const PROFILE_NAME = "ili9486_320x480";
@@ -76,7 +79,7 @@ static constexpr uint8_t PROFILE_ROTATION = DISPLAY_PROFILE.rotation;
 #define LINK_NAME "USB"
 #endif
 
-#define FW_NAME "espdisp 0.5"  // 0.5: FRAME.flags — кадр меньше экрана, растяжение ×2/×4 на плате
+#define FW_NAME "espdisp 0.6"  // 0.6: ESPD_ENC_JPEG_SPLIT — кадр из двух JPEG; 0.5: FRAME.flags — растяжение ×2/×4
 #define HOSTNAME "espdisp"
 
 // Число и размер приёмных буферов — под RAM чипа (флаги сборки в platformio.ini)
@@ -96,8 +99,6 @@ static constexpr uint32_t BUF_PACKET = sizeof(EspdHdr) + BUF_PAYLOAD + ESPD_CRC_
 static_assert(NUM_BUFS >= 3, "ESPD_NUM_BUFS: нужно не меньше 3 буферов");
 static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
 
-static JPEGDEC jpeg;
-
 // Конвейер «декод на ядре 1 -> вывод на ядре 0» (только на двухъядерных чипах: на C6/C3 вывод по SPI
 // и так идёт DMA параллельно с декодом). Полосы — две половины буфера JPEGDEC (JPEG_USES_DMA, до 1024 пикселей),
 // без копирования: свои буферы полос (16 КБ) отнимали у Wi-Fi память — плата падала при подключении к AP
@@ -105,6 +106,15 @@ static JPEGDEC jpeg;
 #define OUT_PIPELINE 1
 #else
 #define OUT_PIPELINE 0
+#endif
+// Два декодера (кадр ESPD_ENC_JPEG_SPLIT) — только с конвейером вывода: оба кладут полосы в одну очередь out_task
+#define DUAL_DECODE OUT_PIPELINE
+
+// Замер этапов (только при OUT_PIPELINE), время в ACK: 0 — медленный этап (как обычно); 1 — чистый декод, полосы
+// не выводятся (экран не меняется); 2 — чистое время вывода полос (CPU out_task, без ожиданий);
+// 3 / 4 — кадр из двух JPEG: декод верха (ядро 1) / низа (ядро 0), с выводом
+#ifndef ESPD_BENCH
+#define ESPD_BENCH 0
 #endif
 
 static uint8_t *s_bufs[NUM_BUFS];
@@ -192,7 +202,7 @@ static void sendCaps(const Route &r) {
   c.rotation = tft.getRotation();
   // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
   bool rawOk = BUF_PAYLOAD >= (uint32_t)s_W * s_H * 2;
-  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG);
+  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0);
   c.rx_buffers = NUM_BUFS;
   c.udp_pace = ESPD_UDP_PACE;
   c.max_payload = BUF_PAYLOAD;  // больше буфер не примет: ПК снижает качество JPEG
@@ -670,9 +680,6 @@ static void wifiTask(void *) {
 
 // ---------- Вывод ----------
 
-static int s_jpegX, s_jpegY;
-static uint8_t s_jpegScale;  // FRAME.flags: растяжение кадра в 2^s раз
-
 static uint8_t frameScale(const EspdHdr *h) { return h->flags & ESPD_FRAME_SCALE_MASK; }
 
 // Кадр (с учётом растяжения) помещается в экран
@@ -703,6 +710,24 @@ static void pushScaled(int x, int y, int w, int h, int stride, const uint16_t *p
   }
 }
 
+#ifndef USE_TFT35_DMA
+#define USE_TFT35_DMA 0
+#endif
+
+// Декодер JPEG: свой экземпляр JPEGDEC (~17 КБ) и место картинки на экране. Второй — для нижнего JPEG
+// кадра ESPD_ENC_JPEG_SPLIT (dec_task на ядре 0)
+struct Dec {
+  JPEGDEC jpeg;
+  int x, y;
+  uint8_t scale;  // FRAME.flags: растяжение в 2^scale раз
+#if OUT_PIPELINE
+  // Половины буфера JPEGDEC: жетонов + невыведенных полос = 1. Колбэк ставит полосу k и берёт жетон — ждёт
+  // вывода полосы k-1, в чью половину декодер запишет k+1. Счётный (до 2): обе полосы могут успеть выйти до take
+  SemaphoreHandle_t halfFree;
+#endif
+};
+static Dec s_dec[DUAL_DECODE ? 2 : 1];
+
 #if OUT_PIPELINE
 enum OutKind : uint8_t { OUT_PIXELS, OUT_FRAME_END, OUT_FENCE };
 struct OutItem {
@@ -713,16 +738,17 @@ struct OutItem {
   int16_t x, y, w, h;     // OUT_PIXELS: x, y — на экране; w×h — пикселей в pixels
   int16_t stride;         // OUT_PIXELS: шаг строки в pixels
   const uint16_t *pixels; // OUT_PIXELS: половина буфера JPEGDEC
+  SemaphoreHandle_t halfFree;  // OUT_PIXELS: жетон половины — вернуть после вывода
   uint32_t decodeUs;      // OUT_FRAME_END: декод, вместе с ожиданием вывода
   Route route;            // OUT_FRAME_END
 };
 static QueueHandle_t s_outQ;         // полосы и концы кадров — в порядке декода
 static SemaphoreHandle_t s_outIdle;  // out_task дошёл до OUT_FENCE
-// Половины буфера JPEGDEC: жетонов + невыведенных полос = 1. Колбэк ставит полосу k и берёт жетон — ждёт
-// вывода полосы k-1, в чью половину декодер запишет k+1. Счётный (до 2): обе полосы могут успеть выйти до take
-static SemaphoreHandle_t s_halfFree;
 
 static void outTask(void *) {
+#if USE_TFT35_DMA
+  Tft35Dma::begin();  // прерывание конца передачи — на этом ядре
+#endif
   bool writing = false;
   uint32_t busyUs = 0;  // вывод текущего кадра
   for (;;) {
@@ -734,13 +760,21 @@ static void outTask(void *) {
         tft.startWrite();
         writing = true;
       }
+#if USE_TFT35_DMA
+      // Полоса разложена в буфер DMA — половина свободна сразу, передача идёт дальше сама
+      Tft35Dma::writeRect(it.x, it.y, it.w, it.h, it.stride, it.pixels, it.scale, tft.busClock());
+#else
       // Синхронно (Bus_Parallel8 копирует данные в свой кэш) — половина свободна сразу
       pushScaled(it.x, it.y, it.w, it.h, it.stride, it.pixels, it.scale);
-      xSemaphoreGive(s_halfFree);
+#endif
+      xSemaphoreGive(it.halfFree);
       busyUs += (uint32_t)(esp_timer_get_time() - t0);
       continue;
     }
     if (writing) {
+#if USE_TFT35_DMA
+      Tft35Dma::finish(tft);
+#endif
       tft.endWrite();
       writing = false;
     }
@@ -751,9 +785,10 @@ static void outTask(void *) {
     busyUs += (uint32_t)(esp_timer_get_time() - t0);
     if (it.status == ESPD_ACK_OK) s_cnt.shown++;
     // В ACK — время медленного этапа конвейера: по нему ПК оценивает загрузку платы
-    sendAck(it.route, it.fid, it.status, max(it.decodeUs, busyUs));
+    sendAck(it.route, it.fid, it.status,
+            ESPD_BENCH == 2 ? busyUs : ESPD_BENCH >= 3 ? it.decodeUs : max(it.decodeUs, busyUs));
     busyUs = 0;
-    // Вывод ждёт шину в цикле; без паузы IDLE ядра 0 может не получить CPU (его проверяет task WDT)
+    // Без паузы IDLE ядра 0 может не получить CPU (его проверяет task WDT)
     vTaskDelay(1);
   }
 }
@@ -766,30 +801,98 @@ static void outFence() {
   xSemaphoreTake(s_outIdle, portMAX_DELAY);
 }
 
-static int jpegToOut(JPEGDRAW *d) {
+static int jpegDraw(JPEGDRAW *d) {
+  if (ESPD_BENCH == 1) return 1;
+  const Dec *dec = (const Dec *)d->pUser;
   OutItem it = {};
   it.kind = OUT_PIXELS;
-  it.scale = s_jpegScale;
-  it.x = s_jpegX + (d->x << s_jpegScale);
-  it.y = s_jpegY + (d->y << s_jpegScale);
+  it.scale = dec->scale;
+  it.x = dec->x + (d->x << dec->scale);
+  it.y = dec->y + (d->y << dec->scale);
   it.w = d->iWidthUsed;
   it.h = d->iHeight;
   it.stride = d->iWidth;
   it.pixels = d->pPixels;
+  it.halfFree = dec->halfFree;
   xQueueSend(s_outQ, &it, portMAX_DELAY);
-  xSemaphoreTake(s_halfFree, portMAX_DELAY);
+  xSemaphoreTake(dec->halfFree, portMAX_DELAY);
   return 1;
 }
 #else
-static int jpegToLcd(JPEGDRAW *d) {
-  if (s_jpegScale) {  // растяжение синхронное: половина буфера JPEGDEC свободна сразу
-    pushScaled(s_jpegX + (d->x << s_jpegScale), s_jpegY + (d->y << s_jpegScale), d->iWidthUsed, d->iHeight,
-               d->iWidth, d->pPixels, s_jpegScale);
+static int jpegDraw(JPEGDRAW *d) {
+  const Dec *dec = (const Dec *)d->pUser;
+  const uint8_t s = dec->scale;
+  if (s) {  // растяжение синхронное: половина буфера JPEGDEC свободна сразу
+    pushScaled(dec->x + (d->x << s), dec->y + (d->y << s), d->iWidthUsed, d->iHeight, d->iWidth, d->pPixels, s);
     return 1;
   }
-  tft.pushImageDMA(s_jpegX + d->x, s_jpegY + d->y, d->iWidthUsed, d->iHeight,
-                   (const lgfx::swap565_t *)d->pPixels);
+  tft.pushImageDMA(dec->x + d->x, dec->y + d->y, d->iWidthUsed, d->iHeight, (const lgfx::swap565_t *)d->pPixels);
   return 1;
+}
+#endif
+
+// Открыть JPEG шириной w; высоту — getHeight()
+static bool openJpeg(Dec &d, const uint8_t *p, uint32_t len, int w) {
+  if (!d.jpeg.openRAM((uint8_t *)p, len, jpegDraw)) return false;
+  if (d.jpeg.getWidth() != w) {
+    d.jpeg.close();
+    return false;
+  }
+  d.jpeg.setPixelType(RGB565_BIG_ENDIAN);
+  d.jpeg.setUserPointer(&d);  // после openRAM: он обнуляет состояние
+  return true;
+}
+
+static bool decodeOpened(Dec &d, int x, int y, uint8_t s) {
+  d.x = x;
+  d.y = y;
+  d.scale = s;
+#if OUT_PIPELINE
+  // decode() каждый раз начинает с первой половины — дождаться вывода последней полосы прошлого кадра
+  xSemaphoreTake(d.halfFree, portMAX_DELAY);
+  xSemaphoreGive(d.halfFree);
+  int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
+#else
+  tft.startWrite();
+  int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
+  tft.endWrite();
+#endif
+  d.jpeg.close();
+  return ok == 1;
+}
+
+#if DUAL_DECODE
+// Нижний JPEG кадра ESPD_ENC_JPEG_SPLIT: render_task (ядро 1) -> dec_task (ядро 0) -> результат обратно
+struct DecJob {
+  const uint8_t *p;
+  uint32_t len;
+  int x, y, w, h;
+  uint8_t s;
+};
+static QueueHandle_t s_decJobQ, s_decDoneQ;
+static uint32_t s_benchUs;  // ESPD_BENCH 3/4: время декода верха / низа последнего кадра
+struct DecDone {
+  bool ok;
+  uint32_t us;
+};
+
+static void decTask(void *) {
+  for (;;) {
+    DecJob j;
+    xQueueReceive(s_decJobQ, &j, portMAX_DELAY);
+    Dec &d = s_dec[1];
+    bool ok = openJpeg(d, j.p, j.len, j.w);
+    if (ok && d.jpeg.getHeight() != j.h) {
+      d.jpeg.close();
+      ok = false;
+    }
+    const int64_t t0 = esp_timer_get_time();
+    if (ok) ok = decodeOpened(d, j.x, j.y, j.s);
+    DecDone r = {ok, (uint32_t)(esp_timer_get_time() - t0)};
+    xQueueSend(s_decDoneQ, &r, portMAX_DELAY);
+    // Ниже приоритетом out_task и приёма, но при полной загрузке ядра 0 IDLE может не получить CPU (task WDT)
+    vTaskDelay(1);
+  }
 }
 #endif
 
@@ -811,33 +914,39 @@ static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
     tft.endWrite();
     return true;
   }
+  Dec &a = s_dec[0];
   if (h->enc == ESPD_ENC_JPEG) {
-#if OUT_PIPELINE
-    if (!jpeg.openRAM((uint8_t *)payload, h->len, jpegToOut)) return false;
-#else
-    if (!jpeg.openRAM((uint8_t *)payload, h->len, jpegToLcd)) return false;
-#endif
-    if (jpeg.getWidth() != h->w || jpeg.getHeight() != h->h) {
-      jpeg.close();
+    if (!openJpeg(a, payload, h->len, h->w)) return false;
+    if (a.jpeg.getHeight() != h->h) {
+      a.jpeg.close();
       return false;
     }
-    jpeg.setPixelType(RGB565_BIG_ENDIAN);
-    s_jpegX = h->x;
-    s_jpegY = h->y;
-    s_jpegScale = s;
-#if OUT_PIPELINE
-    // decode() каждый раз начинает с первой половины — дождаться вывода последней полосы прошлого кадра
-    xSemaphoreTake(s_halfFree, portMAX_DELAY);
-    xSemaphoreGive(s_halfFree);
-    int ok = jpeg.decode(0, 0, JPEG_USES_DMA);
-#else
-    tft.startWrite();
-    int ok = jpeg.decode(0, 0, JPEG_USES_DMA);
-    tft.endWrite();
-#endif
-    jpeg.close();
-    return ok == 1;
+    return decodeOpened(a, h->x, h->y, s);
   }
+#if DUAL_DECODE
+  if (h->enc == ESPD_ENC_JPEG_SPLIT) {
+    // [u32 LE: длина верхнего JPEG][верхний JPEG][нижний JPEG]: оба шириной w, высоты в сумме h
+    uint32_t lenA;
+    if (h->len < 4) return false;
+    memcpy(&lenA, payload, 4);
+    if (lenA + 4 >= h->len) return false;
+    if (!openJpeg(a, payload + 4, lenA, h->w)) return false;
+    const int ha = a.jpeg.getHeight();
+    if (ha >= h->h) {
+      a.jpeg.close();
+      return false;
+    }
+    DecJob j = {payload + 4 + lenA, h->len - 4 - lenA, h->x, h->y + (ha << s), h->w, h->h - ha, s};
+    xQueueSend(s_decJobQ, &j, portMAX_DELAY);
+    const int64_t t0 = esp_timer_get_time();
+    bool okA = decodeOpened(a, h->x, h->y, s);
+    const uint32_t usA = (uint32_t)(esp_timer_get_time() - t0);
+    DecDone b = {};
+    xQueueReceive(s_decDoneQ, &b, portMAX_DELAY);  // буфер кадра освобождается после обоих
+    s_benchUs = ESPD_BENCH == 3 ? usA : b.us;
+    return okA && b.ok;
+  }
+#endif
   return false;
 }
 
@@ -933,6 +1042,7 @@ static void renderTask(void *) {
     bool ok = renderFrame(h, s_bufs[idx] + sizeof(EspdHdr));
     uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
     uint16_t fid = h->frame_id;
+    [[maybe_unused]] const uint8_t enc = h->enc;
     Route r = s_bufRoute[idx];
     releaseBuffer(idx);
     lastFrameMs = millis();
@@ -943,6 +1053,9 @@ static void renderTask(void *) {
     it.status = ok ? ESPD_ACK_OK : ESPD_ACK_DECODE_ERROR;
     it.fid = fid;
     it.decodeUs = us;
+#if DUAL_DECODE
+    if (ESPD_BENCH >= 3 && enc == ESPD_ENC_JPEG_SPLIT) it.decodeUs = s_benchUs;
+#endif
     it.route = r;
     xQueueSend(s_outQ, &it, portMAX_DELAY);
 #else
@@ -996,8 +1109,8 @@ void setup() {
   // Канал — до буферов кадров: его кольцу приёма нужен непрерывный блок, а после буферов
   // ESP32 без PSRAM остаётся с кусками по ~16 КБ
 #if defined(ESPD_BOARD_ESP32_TFT35)
-  esp_rom_printf("[espdisp] %s, heap=%u, largest=%u; UART0 -> %u baud\n", FW_NAME, (unsigned)ESP.getFreeHeap(),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESPD_UART_BAUD);
+  esp_rom_printf("[espdisp] %s, heap=%u, largest=%u; UART0 -> %u baud, bench %d\n", FW_NAME, (unsigned)ESP.getFreeHeap(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESPD_UART_BAUD, ESPD_BENCH);
   if (!Link::begin(ESPD_UART_BAUD, 16384)) {
 #else
   if (!Link::begin(16384)) {
@@ -1019,7 +1132,11 @@ void setup() {
 #if OUT_PIPELINE
   s_outQ = xQueueCreate(8, sizeof(OutItem));
   s_outIdle = xSemaphoreCreateBinary();
-  s_halfFree = xSemaphoreCreateCounting(2, 1);
+  for (Dec &d : s_dec) d.halfFree = xSemaphoreCreateCounting(2, 1);
+#endif
+#if DUAL_DECODE
+  s_decJobQ = xQueueCreate(1, sizeof(DecJob));
+  s_decDoneQ = xQueueCreate(1, sizeof(DecDone));
 #endif
 #if HAVE_WIFI
   s_asmMutex = xSemaphoreCreateMutex();  // до rx_task: он проверяет тайм-аут сборки UDP
@@ -1031,6 +1148,8 @@ void setup() {
   xTaskCreatePinnedToCore(rxTask, "rx", 4096, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(outTask, "out", 4096, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(renderTask, "render", 6144, nullptr, 4, nullptr, 1);
+  // Нижний JPEG кадра ESPD_ENC_JPEG_SPLIT — ниже вывода (2): тот только раскладывает полосы и ждёт DMA
+  xTaskCreatePinnedToCore(decTask, "dec", 6144, nullptr, 1, nullptr, 0);
 #else
   xTaskCreate(rxTask, "rx", 4096, nullptr, 5, nullptr);
   xTaskCreate(renderTask, "render", 6144, nullptr, 4, nullptr);

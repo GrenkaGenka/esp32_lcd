@@ -3,6 +3,8 @@
 // Логи и команды — Serial (UART0 / CP2102, тот же порт, что и для прошивки), 115200
 // Команды: help | info | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1>
 //          panel <ili9486|ili9488|st7796|hx8357d|ili9481> | clk <МГц> | bench [МГц] | drv <0..3> | anim <кадров> | tour | scan
+//          dma [x2] — вывод своим DMA (tft35_dma.hpp) на текущей частоте: замер и detail для сравнения;
+//          x2 — растяжение вдвое
 // panel/inv/rgb/rot/clk/drv сохраняются в NVS; panel перезапускает плату (контроллер выбирается при старте).
 // bench — частоты только до рабочей (или до указанной): выше экран может сбиться.
 // scan — перебор: ногодрыг GPIO без библиотеки, затем все контроллеры LovyanGFX (каждый — с перезагрузки).
@@ -17,6 +19,7 @@
 #include <driver/gpio.h>
 
 #include "display/lgfx_tft35.hpp"
+#include "display/tft35_dma.hpp"
 #include "bitbang8080.h"
 
 static LGFX_TFT35 *tft = nullptr;
@@ -316,6 +319,62 @@ static void setDrive(int cap) {
   for (int8_t p : pins) gpio_set_drive_capability((gpio_num_t)p, (gpio_drive_cap_t)s_drive);
 }
 
+// Вывод через свой DMA (tft35_dma.hpp): плитки 64×16 с шагом строки W (как полосы JPEGDEC) или строки W×2.
+// Время — до конца последней передачи
+static void pushDetailDma(bool tiles, bool fill) {
+  const uint32_t hz = tft->busClock();
+  tft->startWrite();
+  for (int y = 0; y < H(); y += BAND_ROWS) {
+    const int rows = min(BAND_ROWS, H() - y);
+    if (fill) fillDetailBand(y, rows, 0);
+    const uint16_t *b = (const uint16_t *)band;
+    if (tiles) {
+      for (int ty = 0; ty < rows; ty += 16)
+        for (int tx = 0; tx < W(); tx += 64)
+          Tft35Dma::writeRect(tx, y + ty, min(64, W() - tx), min(16, rows - ty), W(), b + ty * W() + tx, 0, hz);
+    } else {
+      for (int ty = 0; ty < rows; ty += 2) Tft35Dma::writeRect(0, y + ty, W(), min(2, rows - ty), W(), b + ty * W(), 0, hz);
+    }
+  }
+  Tft35Dma::finish(*tft);
+  tft->endWrite();
+}
+
+// Растяжение ×2: полосы 240×16 из левой половины detail -> 480×32
+static void pushScaledDma() {
+  const uint32_t hz = tft->busClock();
+  tft->startWrite();
+  for (int y = 0; y < H(); y += BAND_ROWS) {
+    fillDetailBand(y / 2, BAND_ROWS / 2, 0);
+    Tft35Dma::writeRect(0, y, W() / 2, BAND_ROWS / 2, W(), (const uint16_t *)band, 1, hz);
+  }
+  Tft35Dma::finish(*tft);
+  tft->endWrite();
+}
+
+static void runDma(const String &arg) {
+  if (!Tft35Dma::begin()) {
+    Serial.println("[dma] не удалось выделить прерывание I2S0");
+    return;
+  }
+  if (arg == "x2") {
+    pushScaledDma();
+    Serial.println("[dma] x2: левая половина detail, растянутая вдвое");
+    return;
+  }
+  Serial.printf("[dma] шина %.2f МГц, кадр %dx%d\n", tft35RealBusHz(tft->busClock()) / 1e6, W(), H());
+  fillDetailBand(0, BAND_ROWS, 0);
+  for (int mode = 0; mode < 2; mode++) {
+    const int iters = 10;
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < iters; i++) pushDetailDma(mode == 0, false);
+    float us = (esp_timer_get_time() - t0) / (float)iters;
+    Serial.printf("[dma] %s: %.1f мс на кадр = %.1f fps\n", mode == 0 ? "плитки 64x16" : "строки Wx2  ", us / 1e3, 1e6 / us);
+  }
+  pushDetailDma(true, true);
+  Serial.println("[dma] на экране detail, выведенный через DMA плитками, — сравните с командой detail");
+}
+
 static void printInfo() {
   Serial.printf("[info] panel=%s rot=%d %dx%d bus=%.2f МГц drv=%u inv=%d rgb=%d heap=%u (largest %u)\n", tft->kindName(),
                 tft->getRotation(), W(), H(), tft35RealBusHz(tft->busClock()) / 1e6, s_drive, prefs.getBool("inv", false), tft->rgbOrder(),
@@ -331,6 +390,7 @@ static void handle(String line) {
   arg.trim();
 
   if (cmd == "info") printInfo();
+  else if (cmd == "dma") runDma(arg);
   else if (cmd == "bars") drawBars();
   else if (cmd == "frame") drawFrame();
   else if (cmd == "detail") { pushDetail(0); Serial.println("[detail] шахматка 1px, градиенты R/G/B/серый, клетка"); }
@@ -380,7 +440,7 @@ static void handle(String line) {
   else
     Serial.println("cmd: info | bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | "
                    "panel ili9486|ili9488|st7796|hx8357d|ili9481 | clk MHz | bench [MHz] | drv 0..3 | anim N | tour | scan | "
-                   "bb [мкс] | pins | reboot");
+                   "bb [мкс] | pins | dma [x2] | reboot");
 }
 
 void setup() {

@@ -14,9 +14,9 @@ enum class Tft35Panel : uint8_t { ILI9486, ILI9488, ST7796, HX8357D, ILI9481, CO
 static const char *const TFT35_PANEL_NAMES[] = {"ili9486", "ili9488", "st7796", "hx8357d", "ili9481"};
 
 // Частоты I2S в режиме LCD: 80 МГц / целый делитель от 3 — 26.67, 20, 16, 13.33, 11.43, 10 … МГц.
-// 10 МГц: на 20 МГц через буферы шилда и провода экран сбивался (байт данных -> команда; замер на прежней
-// распиновке), а вывод кадра всё равно упирается в CPU — 25 fps уже с 10 МГц
-static constexpr uint32_t TFT35_BUS_HZ = 10000000;
+// 20 МГц: на новой распиновке устойчиво (docs/tests_tft35.md, T2), 26.67 — экран сбивается.
+// С DMA-выводом (tft35_dma.hpp) кадр 480×320 — 17.5 мс против 32.8 на 10 МГц
+static constexpr uint32_t TFT35_BUS_HZ = 20000000;
 
 // Реальная частота шины для запрошенной: делитель — как в lgfx::Bus_Parallel8::config (наибольшая частота <= hz)
 static inline uint32_t tft35RealBusHz(uint32_t hz) {

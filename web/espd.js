@@ -11,6 +11,8 @@ export const WIFI_STATE_NAMES = ["сеть не задана", "подключе
   "связь потеряна, переподключение"];
 export const WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "задана по USB"];
 export const ENC_RAW565 = 0, ENC_JPEG = 1;
+// Два JPEG (верх и низ) для декода на двух ядрах платы — страница пока шлёт один (ENC_JPEG); пара к ESPD_ENC_JPEG_SPLIT
+export const ENC_JPEG_SPLIT = 2;
 // FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 export const FRAME_SCALE_MASK = 0x03, FRAME_SCALE_MAX = 2;
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
