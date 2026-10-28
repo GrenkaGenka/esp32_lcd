@@ -78,6 +78,8 @@ def main():
     ap.add_argument("--subsampling", type=int, default=2, choices=[0, 2], help="2 = 4:2:0, 0 = 4:4:4")
     ap.add_argument("--scale", type=int, default=1, choices=[1, 2, 4],
                     help="кадр в N раз меньше по стороне, плата растягивает сама (меньше байт и декода)")
+    ap.add_argument("--no-optimize", action="store_true",
+                    help="стандартные таблицы Хаффмана (по умолчанию — под кадр: на 5–20%% меньше байт)")
     ap.add_argument("--split", action="store_true",
                     help="кадр двумя JPEG (верх и низ): плата декодирует их на двух ядрах (прошивка 0.6+)")
     ap.add_argument("--fps", type=float, default=30)
@@ -124,7 +126,7 @@ def main():
         print(f"[host] захват: {target.describe()}")
     src = open_source(args.source, target)
     st = Streamer(dev, src, args.enc, args.quality, args.subsampling, args.fps, args.inflight, args.mode,
-                  not args.no_adaptive, args.rotate, scale=args.scale.bit_length() - 1, split=args.split)
+                  not args.no_adaptive, args.rotate, scale=args.scale.bit_length() - 1, split=args.split, optimize=not args.no_optimize)
     try:
         st.run(args.duration)
     except KeyboardInterrupt:

@@ -17,9 +17,10 @@ from .capture import fit_frame, to_rgb565_be
 Q_FLOOR = 40  # ниже не опускаемся, даже если JPEG не влезает в буфер платы (как q_min адаптации)
 
 
-def _jpeg(img, quality, subsampling):
+def _jpeg(img, quality, subsampling, optimize=True):
+    """optimize — таблицы Хаффмана под кадр: на 5–20% меньше байт (канал UART полон), кодирование дольше на ~0.3 мс."""
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=quality, subsampling=subsampling, optimize=False, progressive=False)
+    img.save(buf, "JPEG", quality=quality, subsampling=subsampling, optimize=optimize, progressive=False)
     return buf.getvalue()
 
 
@@ -34,16 +35,16 @@ def split_row(h):
     return hs if 16 <= hs <= h - 16 else 0
 
 
-def encode(img, enc, quality, subsampling, split=False):
+def encode(img, enc, quality, subsampling, split=False, optimize=True):
     """split — кадр двумя JPEG (верх и низ) для декода на двух ядрах платы (ENC_JPEG_SPLIT)."""
     if enc == "raw":
         return to_rgb565_be(img), proto.ENC_RAW565
     hs = split_row(img.height) if split else 0
     if hs:
-        a = _jpeg(img.crop((0, 0, img.width, hs)), quality, subsampling)
-        b = _jpeg(img.crop((0, hs, img.width, img.height)), quality, subsampling)
+        a = _jpeg(img.crop((0, 0, img.width, hs)), quality, subsampling, optimize)
+        b = _jpeg(img.crop((0, hs, img.width, img.height)), quality, subsampling, optimize)
         return struct.pack("<I", len(a)) + a + b, proto.ENC_JPEG_SPLIT
-    return _jpeg(img, quality, subsampling), proto.ENC_JPEG
+    return _jpeg(img, quality, subsampling, optimize), proto.ENC_JPEG
 
 
 def connect_loop(dev, rotate=None, log=print, stop=None):
@@ -66,12 +67,13 @@ def connect_loop(dev, rotate=None, log=print, stop=None):
 
 class Streamer:
     def __init__(self, dev, src, enc="jpeg", quality=95, subsampling=2, fps=30, window=2,
-                 mode="fit", adaptive=True, rotate=None, log=print, scale=0, split=False):
+                 mode="fit", adaptive=True, rotate=None, log=print, scale=0, split=False, optimize=True):
         self.dev, self.src = dev, src
         self.enc, self.subsampling, self.fps = enc, subsampling, fps
         self.window, self.mode, self.rotate, self.log = window, mode, rotate, log
         self.scale = scale  # кадр в 2^scale раз меньше по стороне, плата растягивает сам (FRAME flags)
         self.split = split  # кадр двумя JPEG, если плата умеет (CAPS.enc_mask)
+        self.optimize = optimize  # таблицы Хаффмана под кадр
         self.ctl = AdaptiveQuality(fps, q_start=quality, q_max=quality) if adaptive and enc == "jpeg" else None
         self.quality = quality
         self.history = []  # строки статистики по секундам (dict) — для отчётов
@@ -138,13 +140,13 @@ class Streamer:
             fw, fh = caps.width >> self.scale, caps.height >> self.scale
             img = fit_frame(frame, fw, fh, self.mode, self.src.order)
             t2 = time.perf_counter()
-            payload, enc = encode(img, self.enc, self.quality, self.subsampling, split)
+            payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)
             # Кадр больше буфера платы (ESP32 без PSRAM — 32 КБ на 480x320): снижать q, пока JPEG не влезет
             while enc != proto.ENC_RAW565 and len(payload) > caps.max_payload and self.quality > Q_FLOOR:
                 self.quality = max(Q_FLOOR, self.quality - 10)
                 if self.ctl:
                     self.ctl.q = self.quality
-                payload, enc = encode(img, self.enc, self.quality, self.subsampling, split)
+                payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)
             if len(payload) > caps.max_payload:
                 self.log(f"[host] кадр {len(payload)} Б больше буфера платы ({caps.max_payload} Б) — пропущен")
                 next_t = self._pace(next_t, period)
