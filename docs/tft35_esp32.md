@@ -29,6 +29,34 @@ SPI на шилде только у слота microSD (`SD_SS/SD_DI/SD_DO/SD_SC
 
 ## Подключение
 
+Распиновки (картинки в репозитории):
+
+- ESP32 DevKit (30 пинов, WROOM-32): [docs/img/esp32-devkit-pinout.webp](img/esp32-devkit-pinout.webp)
+- Шилд 3.5" TFT LCD (штыри J1–J4: LCD_D0–D7, LCD_RST/CS/RS/WR/RD, F_CS, SD_*, питание): [docs/img/tft35-shield-pinout.webp](img/tft35-shield-pinout.webp)
+
+![ESP32 DevKit pinout](img/esp32-devkit-pinout.webp)
+![TFT35 shield pinout](img/tft35-shield-pinout.webp)
+
+### Пины ESP32, которые нельзя занимать (аппаратные причины)
+
+![Зарезервированные пины](img/esp32-devkit-pinout-reserved.png)
+
+| GPIO | Почему | Правило |
+|---|---|---|
+| **6, 7, 8, 9, 10, 11** | SPI flash модуля (CLK, D0, D1, D2, D3, CMD) | Никогда. Любое обращение ломает код/flash |
+| **1 (TX0), 3 (RX0)** | UART0 → мост CP2102 (прошивка, канал данных с ПК) | Заняты платой |
+| **12** (MTDI) | Strapping: уровень 1 при старте → flash на 1.8 V, плата не грузится (eFuse не прожжён) | Не использовать, не подтягивать к 1 |
+| **0** (BOOT) | Strapping: 0 при старте = режим прошивки; кнопка BOOT | Не вешать нагрузку/pull-down |
+| **2** | Strapping: должен быть 0/плавать для прошивки; на DevKit синий LED | Только выход после загрузки (у нас UART1 TX логов) |
+| **5** (VSPI_SS) | Strapping: тайминг SDIO, подтянут вверх при старте | Не удерживать в 0 при старте |
+| **15** (MTDO) | Strapping: 0 при старте глушит лог загрузчика | Не удерживать в 0 при старте |
+| **34, 35, 36, 39** | Только вход, без внутренних pull-up/down | Не годятся для выходов (WR, DATA и т. п.) |
+| EN, 3V3, 5V, GND | Сброс и питание | Не использовать как GPIO |
+
+GPIO16/17 на WROOM-32 свободны (заняты PSRAM только на WROVER).
+
+### Таблица подключения
+
 | Шилд | ESP32 GPIO | Примечание |
 |---|---|---|
 | LCD_D0 | 32 | |

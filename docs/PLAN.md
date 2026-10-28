@@ -195,7 +195,7 @@
 
 ```
 esp3/
-├── platformio.ini          # прошивка (как сейчас, корень = PIO-проект)
+├── src/                    # app/ (espdisp), display/, transport/, proto/; бенчи и тесты: disptest/, linkbench/, jpegbench/, tft35test/, diag/
 ├── src/                    # main.cpp, display/, transport/, codec/, proto/
 ├── include/                # общий proto.h (структуры пакетов)
 ├── test/                   # unity-тесты COBS/CRC/сборки фрагментов

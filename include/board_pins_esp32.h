@@ -9,20 +9,20 @@
 #pragma once
 
 // --- Шина данных 8080 (I2S0 в режиме LCD, любые выходные GPIO через матрицу) ---
-#define PIN_LCD_D0    32
-#define PIN_LCD_D1    33
-#define PIN_LCD_D2    25
-#define PIN_LCD_D3    26
-#define PIN_LCD_D4    27
-#define PIN_LCD_D5    14
-#define PIN_LCD_D6    13
-#define PIN_LCD_D7    4
+#define PIN_LCD_D0    16
+#define PIN_LCD_D1    4
+#define PIN_LCD_D2    23
+#define PIN_LCD_D3    22
+#define PIN_LCD_D4    21
+#define PIN_LCD_D5    19
+#define PIN_LCD_D6    18
+#define PIN_LCD_D7    17
 
 // --- Управление ---
-#define PIN_LCD_WR    22
-#define PIN_LCD_RS    21  // D/C
-#define PIN_LCD_CS    17
-#define PIN_LCD_RST   16
+#define PIN_LCD_WR    26
+#define PIN_LCD_RS    25  // D/C
+#define PIN_LCD_CS    33
+#define PIN_LCD_RST   32
 // LCD_RD — на 3.3V: буферы 74x245 на шилде однонаправленные, чтение из панели невозможно
 #define PIN_LCD_RD    -1
 // F_CS — выбор SPI-flash шрифтов на шилде (микросхемы нет) — не подключается
