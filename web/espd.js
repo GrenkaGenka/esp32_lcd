@@ -15,7 +15,7 @@ export const ENC_RAW565 = 0, ENC_JPEG = 1;
 export const FRAME_SCALE_MASK = 0x03, FRAME_SCALE_MAX = 2;
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
 // Скорость serial: UART-мост платы (ESP32 + CP2102, ESPD_UART_BAUD); USB Serial/JTAG (C6/C3) её не использует
-export const SERIAL_BAUD = 921600;
+export const SERIAL_BAUD = 1500000;
 const HDR_SIZE = 24, VERSION = 2;
 
 const CRC_TABLE = (() => {

@@ -10,7 +10,7 @@
   python -m espdisp --port COM9 --window vlc --mode fill
   python -m espdisp --port COM9 --pick --mode fill
   python -m espdisp --port COM9 --source test --enc raw
-  python -m espdisp --port COM13 --baud 921600                       (ESP32 + CP2102, 3.5" 480x320)
+  python -m espdisp --port COM13 --baud 1500000                      (ESP32 + CP2102, 3.5" 480x320)
   python -m espdisp --host espdisp.local --monitor 2 --rotate 0      (Wi-Fi, портрет)
   python -m espdisp --find                                           (платы в сети)
   python -m espdisp --host auto                                      (Wi-Fi, первая найденная плата)

@@ -162,7 +162,7 @@ def cobs_decode(enc: bytes):
 UDP_PORT = 5005
 # Скорость последовательного канала: UART-мост платы (ESP32 + CP2102: ESPD_UART_BAUD в platformio.ini).
 # USB Serial/JTAG (C6/C3) её не использует — работает с любой.
-SERIAL_BAUD = 921600
+SERIAL_BAUD = 1500000
 UDP_FRAG = 1400  # payload фрагмента FRAME по UDP (все, кроме последнего)
 
 

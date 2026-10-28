@@ -61,8 +61,9 @@ static const char *const PROFILE_NAME = "ili9486_320x480";
 static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
 #define LOG Serial1  // UART0 занят каналом данных
 #define LINK_NAME "UART"
+// CP2102 на плате держит только скорости из своей таблицы: 1.5 Мбод — максимум (2 Мбод драйвер подменяет медленной)
 #ifndef ESPD_UART_BAUD
-#define ESPD_UART_BAUD 921600
+#define ESPD_UART_BAUD 1500000
 #endif
 #else
 #include "display/lgfx_st7735.hpp"
