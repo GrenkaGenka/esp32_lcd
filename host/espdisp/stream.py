@@ -141,7 +141,7 @@ class Streamer:
             img = fit_frame(frame, fw, fh, self.mode, self.src.order)
             t2 = time.perf_counter()
             payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)
-            # Кадр больше буфера платы (ESP32 без PSRAM — 32 КБ на 480x320): снижать q, пока JPEG не влезет
+            # Кадр больше буфера платы (ESP32 без PSRAM — 18 КБ на 480x320): снижать q, пока JPEG не влезет
             while enc != proto.ENC_RAW565 and len(payload) > caps.max_payload and self.quality > Q_FLOOR:
                 self.quality = max(Q_FLOOR, self.quality - 10)
                 if self.ctl:
