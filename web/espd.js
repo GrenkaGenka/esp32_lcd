@@ -408,7 +408,7 @@ export class WsLink extends BaseLink {
     if (!this.alive || this.ws.readyState !== WebSocket.OPEN) { this.alive = false; throw new Error("нет связи по Wi-Fi"); }
     this.ws.send(bytes);
     this.lastTx = performance.now();
-    // Обратное давление: не копить в WebSocket больше ~3 кадров (мост отдаёт в UDP мгновенно)
+    // Обратное давление: не копить в WebSocket больше ~3 кадров (мост отдаёт в UDP в темпе платы)
     while (this.ws.bufferedAmount > 64 * 1024 && this.alive) await new Promise((r) => setTimeout(r, 2));
   }
 
@@ -418,10 +418,10 @@ export class WsLink extends BaseLink {
     const cnt = Math.max(1, Math.ceil(payload.length / UDP_FRAG));
     if (cnt > 255) throw new Error("кадр слишком велик для UDP");
     this.inflight.set(frameId & 0xffff, performance.now());
-    const pace = this.caps?.udpPace ?? 0, group = pace & 0x0f, gapMs = pace >> 4;  // темп, который просит плата
+    // Темп фрагментов (CAPS.udp_pace) выдерживает мост start_web.py: таймеры фоновой вкладки Chrome урезает
+    // до раза в секунду и реже — с паузами здесь кадр уходил секундами
     let n = 0;
     for (let i = 0; i < cnt; i++) {
-      if (group && i && i % group === 0) await new Promise((r) => setTimeout(r, gapMs));
       const pkt = buildRaw(FRAME, payload.subarray(i * UDP_FRAG, (i + 1) * UDP_FRAG), { frameId, w, h, enc, flags, fragIdx: i, fragCnt: cnt });
       await this.sendRaw(pkt);
       n += pkt.length;
