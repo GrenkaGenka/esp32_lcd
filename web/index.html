@@ -753,7 +753,12 @@ async function start() {
     const { jpeg, ms: encMs } = await encodeJpeg(quality);
     const payload = new Uint8Array(jpeg);
     const t1 = performance.now();
-    if (payload.length > caps.maxPayload) { log(`кадр ${payload.length} Б больше буфера платы`); quality = Math.max(40, quality - 10); continue; }
+    if (payload.length > caps.maxPayload) {
+      log(`кадр ${payload.length} Б больше буфера платы`);
+      quality = Math.max(40, quality - 10);
+      if (ctl) ctl.q = quality;  // иначе ctl.update раз в секунду вернёт прежнее q, и кадры снова не влезут
+      continue;
+    }
     if (!(await link.waitWindow(2))) continue;
     const t2 = performance.now();
     // поворот мог смениться, пока кадр кодировался — такой кадр не шлём
