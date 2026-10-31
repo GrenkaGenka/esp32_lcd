@@ -17,6 +17,11 @@ export const ENC_RAW565 = 0, ENC_JPEG = 1;
 export const ENC_JPEG_SPLIT = 2;
 // FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 export const FRAME_SCALE_MASK = 0x03, FRAME_SCALE_MAX = 2;
+// s = 3 — растяжение ×1.5 (480×320 из 320×213), если плата объявила CAPS_SCALE_3_2 в CAPS.encMask (бит 7 — не
+// кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
+export const FRAME_SCALE_3_2 = 3, CAPS_SCALE_3_2 = 0x80;
+/** Сторона кадра, который шлёт страница, для стороны экрана n при растяжении s (FRAME.flags) — как proto.scaled_src */
+export const scaledSrc = (n, s) => (s === FRAME_SCALE_3_2 ? Math.floor(n * 2 / 3) : n >> s);
 export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2, ACK_RX_ERROR = 3;
 // Скорость serial: UART-мост платы (ESP32 + CP2102, ESPD_UART_BAUD); USB Serial/JTAG (C6/C3) её не использует
 export const SERIAL_BAUD = 1500000;

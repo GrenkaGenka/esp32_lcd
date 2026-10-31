@@ -51,4 +51,11 @@ wl.alive = true; wl.ws = { readyState: 1, bufferedAmount: 0, send: (b) => sent.p
 globalThis.WebSocket ??= { OPEN: 1 };
 await wl.sendFrame(513, hex(uf.payload), 160, 128, espd.ENC_JPEG);
 assert.deepEqual(sent, uf.frames);
-console.log(`OK: ${n} векторов + CRC/адаптация + Wi-Fi + UDP-фрагменты (${sent.length})`);
+
+// ×1.5: кадр 320×213 для экрана 480×320 (как proto.scaled_src), плата растягивает пару в 3 — кадр ложится в экран
+const outLen = (n, s) => (s === espd.FRAME_SCALE_3_2 ? 3 * (n >> 1) + 2 * (n & 1) : n << s);
+assert.deepEqual([espd.scaledSrc(480, 3), espd.scaledSrc(320, 3)], [320, 213]);
+for (let n = 16; n < 600; n++) assert.ok(outLen(espd.scaledSrc(n, 3), 3) <= n, `×1.5 ${n}`);
+assert.deepEqual([0, 1, 2].map((s) => espd.scaledSrc(480, s)), [480, 240, 120]);
+assert.equal(espd.CAPS_SCALE_3_2 & 0x07, 0);  // не пересекается с битами кодировок
+console.log(`OK: ${n} векторов + CRC/адаптация + Wi-Fi + UDP-фрагменты (${sent.length}) + ×1.5`);
