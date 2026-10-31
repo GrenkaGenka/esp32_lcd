@@ -132,6 +132,19 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(len(body), proto.HDR.size)
 
 
+class ScaleTest(unittest.TestCase):
+    def test_scaled_src(self):
+        # ×1.5 — пара пикселей -> 3, непарный последний -> 2 (как outLen в прошивке): кадр должен лечь в экран
+        def out_len(n, s):
+            return 3 * (n >> 1) + 2 * (n & 1) if s == proto.FRAME_SCALE_3_2 else n << s
+
+        self.assertEqual((proto.scaled_src(480, 3), proto.scaled_src(320, 3)), (320, 213))
+        self.assertEqual((out_len(320, 3), out_len(213, 3)), (480, 320))
+        for n in range(16, 600):
+            self.assertLessEqual(out_len(proto.scaled_src(n, 3), 3), n)
+        self.assertEqual([proto.scaled_src(480, s) for s in range(3)], [480, 240, 120])
+
+
 class WifiProtoTest(unittest.TestCase):
     def test_set_payload(self):
         p = proto.wifi_set_payload("Дом-5G", "secret123")

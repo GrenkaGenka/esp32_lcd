@@ -30,6 +30,14 @@ ENC_RAW565, ENC_JPEG = 0, 1
 ENC_JPEG_SPLIT = 2
 # FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
+# s = 3 — растяжение ×1.5 (480x320 из 320x213), если плата объявила CAPS_SCALE_3_2 в CAPS.enc_mask (бит 7 — не
+# кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
+FRAME_SCALE_3_2, CAPS_SCALE_3_2 = 3, 0x80
+
+
+def scaled_src(n, s):
+    """Сторона кадра, который ПК шлёт для стороны экрана n при растяжении s (FRAME.flags)."""
+    return n * 2 // 3 if s == FRAME_SCALE_3_2 else n >> s
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED, ACK_RX_ERROR = 0, 1, 2, 3
 ACK_UNKNOWN_ID = 0xFFFF  # ACK_RX_ERROR: заголовок битого пакета не разобрать
 

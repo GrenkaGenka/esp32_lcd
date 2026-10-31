@@ -78,8 +78,9 @@ def main():
     ap.add_argument("--quality", type=int, default=95, help="стартовое и максимальное качество JPEG")
     ap.add_argument("--no-adaptive", action="store_true", help="не менять качество автоматически")
     ap.add_argument("--subsampling", type=int, default=2, choices=[0, 2], help="2 = 4:2:0, 0 = 4:4:4")
-    ap.add_argument("--scale", type=int, default=1, choices=[1, 2, 4],
-                    help="кадр в N раз меньше по стороне, плата растягивает сама (меньше байт и декода)")
+    ap.add_argument("--scale", type=float, default=1, choices=[1, 1.5, 2, 4],
+                    help="кадр в N раз меньше по стороне, плата растягивает сама (меньше байт и декода); "
+                         "1.5 — только ESP32-C6 + шилд 3.5\" (прошивка 0.7+)")
     ap.add_argument("--no-optimize", action="store_true",
                     help="стандартные таблицы Хаффмана (по умолчанию — под кадр: на 5–20%% меньше байт)")
     ap.add_argument("--split", action="store_true",
@@ -134,7 +135,7 @@ def main():
     if rl:
         print(f"[host] журнал: {rl.path_log} и {rl.path_csv}")
     st = Streamer(dev, src, args.enc, args.quality, args.subsampling, args.fps, args.inflight, args.mode,
-                  not args.no_adaptive, args.rotate, log=rl.log if rl else print, scale=args.scale.bit_length() - 1,
+                  not args.no_adaptive, args.rotate, log=rl.log if rl else print, scale={1: 0, 2: 1, 4: 2, 1.5: proto.FRAME_SCALE_3_2}[args.scale],
                   split=args.split, optimize=not args.no_optimize, on_row=rl.row if rl else None)
     try:
         st.run(args.duration)

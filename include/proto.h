@@ -63,7 +63,8 @@ struct EspdHdr {
   uint8_t frag_cnt;
   uint16_t x, y, w, h;  // FRAME: w×h — размер пикселей в payload; на экране — (w << s)×(h << s) с (x, y)
   uint8_t enc;    // EspdEnc
-  uint8_t flags;  // FRAME: биты 0–1 — s, растяжение на плате в 2^s раз (ESPD_FRAME_SCALE_MASK; прошивка 0.5+)
+  uint8_t flags;  // FRAME: биты 0–1 — s, растяжение на плате в 2^s раз (ESPD_FRAME_SCALE_MASK; прошивка 0.5+),
+                  // s = 3 — в 1.5 раза (ESPD_FRAME_SCALE_3_2)
   uint16_t reserved;
   uint32_t len;   // длина payload
 };
@@ -185,6 +186,10 @@ static constexpr uint32_t ESPD_CRC_SIZE = 4;
 // FRAME.flags: ПК шлёт кадр в 2/4 раза меньше экрана (меньше байт и декода), плата растягивает его повтором пикселей
 static constexpr uint8_t ESPD_FRAME_SCALE_MASK = 0x03;
 static constexpr uint8_t ESPD_FRAME_SCALE_MAX = 2;  // ×4
+// s = 3 — растяжение ×1.5 (480×320 из 320×213: пара пикселей -> 3, средний — среднее соседей). Только если плата
+// объявила ESPD_CAPS_SCALE_3_2 в CAPS.enc_mask (бит 7 — не кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
+static constexpr uint8_t ESPD_FRAME_SCALE_3_2 = 3;
+static constexpr uint8_t ESPD_CAPS_SCALE_3_2 = 0x80;
 // UDP: порт устройства и размер фрагмента (24 + 1400 + 4 = 1428 Б — без IP-фрагментации при MTU 1500)
 static constexpr uint16_t ESPD_UDP_PORT = 5005;
 static constexpr uint16_t ESPD_UDP_FRAG = 1400;

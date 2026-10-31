@@ -2,8 +2,10 @@
 // Этап 1 переноса на C6 (docs/c6_migration.md): 3.5" 320×480 ILI9486 на шине PARLIO (bus_parlio_c6.hpp)
 // Пины — include/board_pins_c6_tft35.h. Команды и логи — Serial (UART0 -> CH343, COM8), 115200
 // Команды: help | info | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1> | clk <МГц> | bench | anim <кадров>
-//          | drv <0..3> | tour | sniff | sniffg | bbh <N> | pdetail <0..2> | pbench | psniff | reboot
-// pdetail/pbench/psniff — этап 2, вывод кадра полосами (tft35_parlio.hpp): картинка ×1/×2/×4, замер, анализатор.
+//          | drv <0..3> | tour | sniff | sniffg | bbh <N> | pdetail <0..2|1.5> | ptext <0..2|1.5> | pbench
+//          | psniff | reboot
+// pdetail/pbench/psniff — этап 2, вывод кадра полосами (tft35_parlio.hpp): картинка ×1/×2/×4/×1.5, замер, анализатор;
+// ptext 1|1.5 — текст в разрешении источника, растянутый ×2 / ×1.5: сравнить читаемость.
 // sniff/sniffg — программный анализатор шины на 5 кГц (стык передач DMA; окно и пиксели LovyanGFX с DC).
 // drv по умолчанию 0: с 3 на перемычках к шилду звон — сбои в случайных местах даже на 10 МГц
 // inv/rgb/rot/clk/drv/bbh сохраняются в NVS. После старта — визуальный тур по кругу до любого ввода.
@@ -407,15 +409,23 @@ static void runSniffGfx() {
 
 // ---------- Этап 2: вывод кадра полосами (display/tft35_parlio.hpp) ----------
 // Источник — как у JPEGDEC с JPEG_USES_DMA: куски до 64×16 слева направо, по очереди в две половины буфера.
-// Кадр источника (W >> s) × (H >> s), растянутый в 2^s раз, занимает весь экран.
+// Кадр источника srcLen(W) × srcLen(H), растянутый в 2^s раз (s = 3 — в 1.5), занимает весь экран.
 
 static constexpr int CH_W = 64, CH_H = 16;
 static uint16_t s_chunk[2][CH_W * CH_H];
 
+static constexpr uint8_t S15 = Tft35Parlio::SCALE_3_2;
+static int srcLen(int n, uint8_t s) { return s == S15 ? n * 2 / 3 : n >> s; }  // 480×320 ×1.5 — из 320×213
+static int toScreen(int x, uint8_t s) { return s == S15 ? x * 3 / 2 : x << s; }
+static const char *scaleName(uint8_t s) {
+  static const char *const n[] = {"x1", "x2", "x4", "x1.5"};
+  return n[s & 3];
+}
+
 // src == nullptr: каждый кусок — узор detail (растянутый должен выглядеть как команда detail);
 // иначе куски берутся из готовой полосы src шириной MAX_W — замер шины и CPU вывода без генерации
 static void feedFrame(uint8_t s, uint32_t phase, const uint16_t *src) {
-  const int sw = W() >> s, sh = H() >> s;
+  const int sw = srcLen(W(), s), sh = srcLen(H(), s);
   tft->startWrite();
   Tft35Parlio::beginFrame(*tft, 0, 0, sw, sh, s);
   int half = 0;
@@ -428,7 +438,7 @@ static void feedFrame(uint8_t s, uint32_t phase, const uint16_t *src) {
       }
       uint16_t *c = s_chunk[half];
       for (int r = 0; r < h; r++)
-        for (int x = 0; x < w; x++) c[r * w + x] = detailPx((sx + x) << s, (sy + r) << s, phase).raw;
+        for (int x = 0; x < w; x++) c[r * w + x] = detailPx(toScreen(sx + x, s), toScreen(sy + r, s), phase).raw;
       Tft35Parlio::put(sx, sy, w, h, w, c);
     }
   Tft35Parlio::finish();
@@ -439,8 +449,62 @@ static void runPDetail(uint8_t s) {
   Tft35Parlio::resetStats();
   feedFrame(s, 0);
   const auto &st = Tft35Parlio::stats();
-  Serial.printf("[pdetail] x%d: источник %dx%d, полос %u, передач %u; должно выглядеть как detail\n", 1 << s,
-                W() >> s, H() >> s, (unsigned)st.strips, (unsigned)st.sends);
+  Serial.printf("[pdetail] %s: источник %dx%d, полос %u, передач %u; должно выглядеть как detail\n", scaleName(s),
+                srcLen(W(), s), srcLen(H(), s), (unsigned)st.strips, (unsigned)st.sends);
+}
+
+// Текст и тонкие линии, нарисованные в разрешении источника (спрайт), растянутые на весь экран: сравнить
+// читаемость ×1.5 (источник 320×213) и ×2 (240×160) глазами
+static void runPText(uint8_t s) {
+  const int sw = srcLen(W(), s), sh = srcLen(H(), s);
+  LGFX_Sprite sp(tft);
+  sp.setColorDepth(16);  // RGB565 big-endian в памяти — как у JPEGDEC
+  if (!sp.createSprite(sw, sh)) {
+    Serial.printf("[ptext] нет памяти под спрайт %dx%d\n", sw, sh);
+    return;
+  }
+  sp.fillScreen(C_WHITE);
+  sp.setTextColor(C_BLACK);
+  sp.setTextSize(1);
+  static const char *const lines[] = {
+      "static void put32(int sx, int w, int h) {",
+      "  const int ox = outLen(sx, SCALE_3_2);",
+      "  for (int r = 0; r < h; r += 2) {",
+      "    expand32(a, px, w);  // a (a+b)/2 b",
+      "The quick brown fox jumps over 0123456789",
+      "il1| I/O mm WW #%@ {}[] ;:,. -+=*_~^`'\"",
+  };
+  int y = 2;
+  for (const char *l : lines) {
+    sp.setCursor(2, y);
+    sp.print(l);
+    y += 10;
+  }
+  sp.setTextColor(C_RED);
+  sp.setCursor(2, y);
+  sp.printf("%s  src %dx%d -> %dx%d", scaleName(s), sw, sh, W(), H());
+  y += 14;
+  for (int i = 0; i < 6; i++) sp.drawFastHLine(2, y + i * 3, sw / 2, C_BLACK);  // линии 1 px через 2
+  for (int i = 0; i < 12; i++) sp.drawFastVLine(sw / 2 + 10 + i * 2, y, 16, C_BLUE);  // вертикальные через 1
+  sp.drawCircle(sw - 30, y + 8, 18, C_BLACK);
+  y += 24;
+  for (int x = 0; x < sw; x++) sp.drawFastVLine(x, y, sh - y, sp.color565(x * 255 / sw, 128, 255 - x * 255 / sw));
+  sp.setTextColor(C_WHITE);
+  sp.setCursor(4, y + 4);
+  sp.print("white text on gradient");
+
+  const uint16_t *buf = (const uint16_t *)sp.getBuffer();
+  Tft35Parlio::resetStats();
+  tft->startWrite();
+  Tft35Parlio::beginFrame(*tft, 0, 0, sw, sh, s);
+  for (int sy = 0; sy < sh; sy += CH_H)
+    for (int sx = 0; sx < sw; sx += CH_W)
+      Tft35Parlio::put(sx, sy, min(CH_W, sw - sx), min(CH_H, sh - sy), sw, buf + sy * sw + sx);
+  Tft35Parlio::finish();
+  tft->endWrite();
+  sp.deleteSprite();
+  Serial.printf("[ptext] %s: источник %dx%d, CPU вывода %.2f мс\n", scaleName(s), sw, sh,
+                Tft35Parlio::stats().cpuUs / 1e3);
 }
 
 // Критерий этапа 2: кадр ×1 — шина <= 16.6 мс на 20 МГц, CPU вывода < 3 мс
@@ -455,14 +519,14 @@ static void runPBench() {
     Serial.printf("[pbench] memcpy 300 КБ: %.2f мс\n", (esp_timer_get_time() - t) / 1e3f / 10 * 300.0f / 30.0f);
   }
   Serial.println("[pbench] scale | frame_ms fps | cpu_ms wait_ms | полос передач");
-  for (uint8_t s = 0; s <= 2; s++) {
+  for (uint8_t s : {(uint8_t)0, S15, (uint8_t)1, (uint8_t)2}) {
     const int iters = 20;
     Tft35Parlio::resetStats();
     const int64_t t0 = esp_timer_get_time();
     for (int i = 0; i < iters; i++) feedFrame(s, 0, src);
     const float us = (esp_timer_get_time() - t0) / (float)iters;
     const auto &st = Tft35Parlio::stats();
-    Serial.printf("[pbench]    x%d | %8.2f %5.1f | %6.2f %7.2f | %5u %7u\n", 1 << s, us / 1e3, 1e6 / us,
+    Serial.printf("[pbench] %5s | %8.2f %5.1f | %6.2f %7.2f | %5u %7u\n", scaleName(s), us / 1e3, 1e6 / us,
                   st.cpuUs / 1e3 / iters, st.waitUs / 1e3 / iters, (unsigned)(st.strips / iters),
                   (unsigned)(st.sends / iters));
   }
@@ -520,20 +584,33 @@ static bool psniffCase(uint8_t sc, int sw, int sh, int cw, int chh) {
       pxEnd = i;
       break;
     }
-  const int lw = sw << sc, lh = sh << sc, want = lw * lh * 2, n = pxEnd - px0;
+  const int lw = Tft35Parlio::outLen(sw, sc), lh = Tft35Parlio::outLen(sh, sc), want = lw * lh * 2,
+            n = pxEnd - px0;
+  // Ожидание ×1.5 — независимо от put32: тройка экрана k*3+m из пары 2k, 2k+1 (m = 1 — среднее), хвост — 2k
+  auto be = [&](int x, int y) { return __builtin_bswap16(sniffSrc(x, y)); };
+  auto row15 = [&](int X, int y) -> uint16_t {
+    const int k = X / 3, m = X % 3;
+    if (2 * k + 1 >= sw || m == 0) return be(2 * k, y);
+    return m == 2 ? be(2 * k + 1, y) : Tft35Parlio::avg565(be(2 * k, y), be(2 * k + 1, y));
+  };
+  auto px15 = [&](int X, int Y) -> uint16_t {
+    const int k = Y / 3, m = Y % 3;
+    if (2 * k + 1 >= sh || m == 0) return __builtin_bswap16(row15(X, 2 * k));
+    return __builtin_bswap16(m == 2 ? row15(X, 2 * k + 1) : Tft35Parlio::avg565(row15(X, 2 * k), row15(X, 2 * k + 1)));
+  };
   int bad = -1;
   for (int i = 0; i < n && i < want && px0 + i < Sniff::MAXB; i++) {
     const int p = i / 2, x = p % lw, y = p / lw;
-    const uint16_t v = sniffSrc(x >> sc, y >> sc);
+    const uint16_t v = sc == S15 ? px15(x, y) : sniffSrc(x >> sc, y >> sc);
     if (s.got[px0 + i] != (uint8_t)((i & 1) ? v : v >> 8)) {
       bad = i;
       break;
     }
   }
   const auto &st = Tft35Parlio::stats();
-  Serial.printf("[psniff] x%d %dx%d кусками %dx%d -> %dx%d: полос %u, передач %u, пачек CS %d, фронтов WR при "
+  Serial.printf("[psniff] %s %dx%d кусками %dx%d -> %dx%d: полос %u, передач %u, пачек CS %d, фронтов WR при "
                 "CS=1: %d; пикселей %d Б из %d\n",
-                1 << sc, sw, sh, cw, chh, lw, lh, (unsigned)st.strips, (unsigned)st.sends, s.bursts, s.wrIdle, n,
+                scaleName(sc), sw, sh, cw, chh, lw, lh, (unsigned)st.strips, (unsigned)st.sends, s.bursts, s.wrIdle, n,
                 want);
   sniffPrint(s, 0, px0 + 8);
   if (bad >= 0) {
@@ -554,8 +631,13 @@ static void runPSniff() {
   ok += psniffCase(0, 40, 6, 16, 3);   // полоса 240 Б — через кэш шины; последний кусок 8 px
   ok += psniffCase(1, 24, 4, 8, 2);    // ×2: полосы по 384 Б — DMA без копии
   ok += psniffCase(2, 4, 10, 4, 10);   // ×4: 40 строк — два буфера (1024 + 256 Б)
+  // ×1.5: 23×7 -> 35×11 — нечётные ширина (последний кусок 7 px -> хвост ×2) и высота (последняя строка ×2),
+  // строка экрана нечётной длины (пиксели не выровнены на 4: путь по одному)
+  ok += psniffCase(S15, 23, 7, 8, 4);
+  // ×1.5: 16×4 -> 24×6 — всё выровнено, средние строки словами по два пикселя
+  ok += psniffCase(S15, 16, 4, 8, 4);
   tft->setBusClock(hz0);
-  Serial.printf("[psniff] итог %d/3\n", ok);
+  Serial.printf("[psniff] итог %d/5\n", ok);
 }
 
 // ---------- Команды ----------
@@ -613,7 +695,8 @@ static void handle(String line) {
   else if (cmd == "tour") runTour();
   else if (cmd == "sniff") runSniff();
   else if (cmd == "sniffg") runSniffGfx();
-  else if (cmd == "pdetail") runPDetail((uint8_t)constrain(arg.toInt(), 0, 2));
+  else if (cmd == "pdetail") runPDetail(arg == "1.5" ? S15 : (uint8_t)constrain(arg.toInt(), 0, 2));
+  else if (cmd == "ptext") runPText(arg == "1.5" ? S15 : (uint8_t)constrain(arg.toInt(), 0, 2));
   else if (cmd == "pbench") runPBench();
   else if (cmd == "psniff") runPSniff();
   else if (cmd == "bbh") {
@@ -627,7 +710,7 @@ static void handle(String line) {
   else if (cmd == "reboot") ESP.restart();
   else
     Serial.println("cmd: info | bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | clk MHz | bench | drv 0..3 | "
-                   "anim N | tour | sniff | sniffg | bbh N | pdetail 0..2 | pbench | psniff | reboot");
+                   "anim N | tour | sniff | sniffg | bbh N | pdetail 0..2|1.5 | ptext 0..2|1.5 | pbench | psniff | reboot");
 }
 
 void setup() {

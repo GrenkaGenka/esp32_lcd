@@ -72,7 +72,7 @@ class Streamer:
         self.dev, self.src = dev, src
         self.enc, self.subsampling, self.fps = enc, subsampling, fps
         self.window, self.mode, self.rotate, self.log = window, mode, rotate, log
-        self.scale = scale  # кадр в 2^scale раз меньше по стороне, плата растягивает сам (FRAME flags)
+        self.scale = scale  # FRAME.flags: кадр в 2^scale раз меньше по стороне (3 — в 1.5), плата растягивает сама
         self.split = split  # кадр двумя JPEG, если плата умеет (CAPS.enc_mask)
         self.optimize = optimize  # таблицы Хаффмана под кадр
         self.ctl = AdaptiveQuality(fps, q_start=quality, q_max=quality) if adaptive and enc == "jpeg" else None
@@ -96,6 +96,9 @@ class Streamer:
         split = self.split and self.enc == "jpeg" and bool(caps.enc_mask & (1 << proto.ENC_JPEG_SPLIT))
         if self.split and not split:
             self.log("[host] плата не принимает кадр из двух JPEG (нужна прошивка 0.6+ на двух ядрах) — один JPEG")
+        if self.scale == proto.FRAME_SCALE_3_2 and not caps.enc_mask & proto.CAPS_SCALE_3_2:
+            self.log("[host] плата не растягивает ×1.5 (нужна прошивка 0.7+ на ESP32-C6 + шилд 3.5\") — шлю ×2")
+            self.scale = 1
         self._lock = threading.Condition()
         self._acc = self._new_acc()
         self._cap_t = {}  # frame_id -> момент начала захвата (для e2e)
@@ -145,7 +148,7 @@ class Streamer:
                     self._acc["idle"] += 1
                 next_t = self._pace(next_t, period)
                 continue
-            fw, fh = caps.width >> self.scale, caps.height >> self.scale
+            fw, fh = proto.scaled_src(caps.width, self.scale), proto.scaled_src(caps.height, self.scale)
             img = fit_frame(frame, fw, fh, self.mode, self.src.order)
             t2 = time.perf_counter()
             payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)

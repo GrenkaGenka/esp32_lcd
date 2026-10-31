@@ -91,7 +91,15 @@ static constexpr uint8_t PROFILE_ROTATION = DISPLAY_PROFILE.rotation;
 #define LINK_NAME "USB"
 #endif
 
-#define FW_NAME "espdisp 0.6"  // 0.6: ESPD_ENC_JPEG_SPLIT — кадр из двух JPEG; 0.5: FRAME.flags — растяжение ×2/×4
+// 0.7: растяжение ×1.5 (ESPD_FRAME_SCALE_3_2, только ESP32-C6 + шилд 3.5"); 0.6: ESPD_ENC_JPEG_SPLIT — кадр из двух
+// JPEG; 0.5: FRAME.flags — растяжение ×2/×4
+#define FW_NAME "espdisp 0.7"
+// Растяжение ×1.5 умеет только вывод полосами tft35_parlio.hpp
+#if defined(ESPD_BOARD_C6_TFT35)
+static constexpr bool HAVE_SCALE_3_2 = true;
+#else
+static constexpr bool HAVE_SCALE_3_2 = false;
+#endif
 #define HOSTNAME "espdisp"
 
 // Число и размер приёмных буферов — под RAM чипа (флаги сборки в platformio.ini)
@@ -269,7 +277,8 @@ static void sendCaps(const Route &r) {
   c.rotation = tft.getRotation();
   // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
   bool rawOk = bufPayload() >= (uint32_t)s_W * s_H * 2;
-  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0);
+  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0) |
+               (HAVE_SCALE_3_2 ? ESPD_CAPS_SCALE_3_2 : 0);
   c.rx_buffers = NUM_BUFS;
   c.udp_pace = ESPD_UDP_PACE;
   c.max_payload = bufPayload();  // больше буфер не примет: ПК снижает качество JPEG
@@ -952,10 +961,15 @@ static void wifiTask(void *) {
 
 static uint8_t frameScale(const EspdHdr *h) { return h->flags & ESPD_FRAME_SCALE_MASK; }
 
+// Пикселей экрана из n пикселей кадра: ×2^s; s = ESPD_FRAME_SCALE_3_2 — ×1.5 (как Tft35Parlio::outLen)
+static uint32_t scaledLen(uint32_t n, uint8_t s) {
+  return s == ESPD_FRAME_SCALE_3_2 ? 3 * (n >> 1) + 2 * (n & 1) : n << s;
+}
+
 // Кадр (с учётом растяжения) помещается в экран
 static bool fitsScreen(const EspdHdr *h) {
   uint8_t s = frameScale(h);
-  return h->x + ((uint32_t)h->w << s) <= s_W && h->y + ((uint32_t)h->h << s) <= s_H;
+  return h->x + scaledLen(h->w, s) <= s_W && h->y + scaledLen(h->h, s) <= s_H;
 }
 
 // Вывести w×h пикселей (RGB565 big-endian, шаг строки stride), растянув в 2^s раз повтором пикселей:
@@ -1187,9 +1201,12 @@ static void decTask(void *) {
 
 static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
   const uint8_t s = frameScale(h);
-  if (!h->w || !h->h || s > ESPD_FRAME_SCALE_MAX || !fitsScreen(h) || ((uint32_t)h->w << s) > SCALE_LINE_PX) return false;
+  if (!h->w || !h->h || (s > ESPD_FRAME_SCALE_MAX && !(HAVE_SCALE_3_2 && s == ESPD_FRAME_SCALE_3_2)) ||
+      !fitsScreen(h) || scaledLen(h->w, s) > SCALE_LINE_PX)
+    return false;
   if (h->enc == ESPD_ENC_RAW565) {
-    if (h->len != (uint32_t)h->w * h->h * 2) return false;
+    // ×1.5 — только JPEG (растяжение в полосах tft35_parlio)
+    if (h->len != (uint32_t)h->w * h->h * 2 || s == ESPD_FRAME_SCALE_3_2) return false;
 #if OUT_PIPELINE
     outFence();
 #endif
