@@ -46,6 +46,54 @@ class TestSource:
         pass
 
 
+class TextScrollSource:
+    """Воспроизводимый «экран»: плотный мелкий текст исходников прокручивается по 6 px за кадр, нижняя треть —
+    плавный градиент. Содержимое не зависит от того, что на мониторе, а размер JPEG меняется по кадру так же, как
+    у настоящего экрана (текст — худший случай для JPEG, градиент — лучший)."""
+
+    order = "RGB"
+
+    def __init__(self, w=960, h=640, step=6):
+        self.w, self.h, self.step = w, h, step
+        self.n = 0
+        self.changed = True
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[2]
+        lines = []
+        for f in ("src/app/espdisp_main.cpp", "host/espdisp/stream.py", "host/espdisp/link.py"):
+            try:
+                lines += (root / f).read_text(encoding="utf-8").splitlines()
+            except OSError:
+                pass
+        lines = [ln.replace("	", "    ")[:150] for ln in lines] or ["text"] * 400
+        try:
+            font = ImageFont.truetype("consola.ttf", 13)
+        except OSError:
+            font = ImageFont.load_default(size=13)
+        lh = 15
+        self._tall = Image.new("RGB", (w, lh * len(lines) + h), (255, 255, 255))
+        d = ImageDraw.Draw(self._tall)
+        for i, ln in enumerate(lines):
+            d.text((6, i * lh), ln, fill=(20, 20, 20), font=font)
+        # нижняя часть кадра — градиент (ровная картинка), чтобы размер JPEG менялся с прокруткой
+        yy, xx = np.mgrid[0 : h // 3, 0:w]
+        self._grad = np.stack([xx * 255 // w, yy * 255 // (h // 3), (xx + yy) % 256], -1).astype(np.uint8)
+        self._span = max(1, self._tall.height - h)
+
+    def grab(self):
+        # Кадры идут по кругу: чередуем «весь текст» и «текст + градиент» по 40 кадров
+        y = (self.n * self.step) % self._span
+        win = np.asarray(self._tall.crop((0, y, self.w, y + self.h))).copy()
+        if (self.n // 40) % 2:
+            win[self.h - self._grad.shape[0] :] = self._grad
+        self.n += 1
+        return win
+
+    def close(self):
+        pass
+
+
 class MssSource:
     """Захват через mss: работает везде, прямоугольник может пересекать мониторы."""
 
@@ -167,6 +215,8 @@ def open_source(name, target=None):
         return TestSource()
     if name == "test-heavy":
         return TestSource(heavy=True)
+    if name == "text":
+        return TextScrollSource()
     if name == "mss":
         return MssSource(target)
     if name == "dxcam":

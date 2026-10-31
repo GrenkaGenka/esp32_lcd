@@ -93,11 +93,40 @@ static constexpr uint8_t PROFILE_ROTATION = DISPLAY_PROFILE.rotation;
 #define ESPD_UDP_PACE 0  // CAPS.udp_pace: темп фрагментов UDP для ПК, 0 — без пауз
 #endif
 static constexpr int NUM_BUFS = ESPD_NUM_BUFS;
-static constexpr uint32_t BUF_PAYLOAD = ESPD_BUF_PAYLOAD;
-static constexpr uint32_t BUF_PACKET = sizeof(EspdHdr) + BUF_PAYLOAD + ESPD_CRC_SIZE;
+// Малый размер — с Wi-Fi: радио нужно ≥ ~60 КБ свободной кучи. -DESPD_BUF_PAYLOAD_USB=N — большой размер для работы
+// по USB, когда радио остановлено (кадр при q40 бывает больше 18 КБ — тогда ПК его не мог отправить вовсе):
+// плата переходит на него после HELLO по USB и возвращается к малому перед включением Wi-Fi (см. serviceBufResize)
+static constexpr uint32_t BUF_PAYLOAD_SMALL = ESPD_BUF_PAYLOAD;
+#if defined(ESPD_BUF_PAYLOAD_USB) && !defined(ESPD_NO_WIFI)
+#define HAVE_BUF_RESIZE 1
+static constexpr uint32_t BUF_PAYLOAD_USB = ESPD_BUF_PAYLOAD_USB;
+static_assert(ESPD_BUF_PAYLOAD_USB >= ESPD_BUF_PAYLOAD && ESPD_BUF_PAYLOAD_USB <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD_USB вне допустимого");
+#else
+#define HAVE_BUF_RESIZE 0
+#endif
+static volatile uint32_t s_bufPayload = BUF_PAYLOAD_SMALL;  // текущий размер payload буфера (меняет только rx_task)
+static inline uint32_t bufPayload() { return s_bufPayload; }
+static inline uint32_t bufPacket() { return sizeof(EspdHdr) + s_bufPayload + ESPD_CRC_SIZE; }
+#if HAVE_BUF_RESIZE
+// Режим «USB»: на первый HELLO по USB плата один раз перезагружается (метка в RTC переживает программный сброс) и
+// стартует с чистой кучей: без радио, с буферами кадров максимального размера (до BUF_PAYLOAD_USB, сколько влезет с
+// запасом кучи). Вырастить буферы на ходу после работы Wi-Fi не выходит — куча раздроблена (3 × 28 КБ уже не
+// помещались, 24 КБ — да). Wi-Fi по команде сжимает буферы на месте (serviceBufResize) и включает радио.
+enum : uint8_t { BUF_REQ_NONE = 0, BUF_REQ_SHRINK = 2 };
+static volatile uint8_t s_bufReq = BUF_REQ_NONE;  // просьба вернуть малые буферы: выполняет rx_task
+static volatile uint32_t s_bufReqMs;
+static SemaphoreHandle_t s_bufDone;               // rx_task закончил смену (успешно или нет)
+// DIAG.buf_flags: бит 0 — не хватило памяти, бит 1 — не дождались смены, бит 2 — буферы сжаты, бит 3 — режим USB
+static volatile uint8_t s_bufFlags = 0, s_bufLargestKb = 0;
+static bool s_usbMode = false;                    // загружены в режиме USB: большие буферы, радио не стартует
+static RTC_NOINIT_ATTR uint32_t s_rtcMode;
+static constexpr uint32_t RTC_MODE_USB = 0x55534221;
+// Куча, которую оставляем после больших буферов (стеки, очереди, UART; в режиме USB больше ничего не растёт)
+static constexpr uint32_t USB_HEAP_RESERVE = 32 * 1024;
+#endif
 // Минимум 3: serial держит 1 + окно ПК в 2 кадра (приём/сборка и показ)
 static_assert(NUM_BUFS >= 3, "ESPD_NUM_BUFS: нужно не меньше 3 буферов");
-static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
+static_assert(BUF_PAYLOAD_SMALL >= ESPD_UDP_FRAG && BUF_PAYLOAD_SMALL <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
 
 // Конвейер «декод на ядре 1 -> вывод на ядре 0» (только на двухъядерных чипах: на C6/C3 вывод по SPI
 // и так идёт DMA параллельно с декодом). Полосы — две половины буфера JPEGDEC (JPEG_USES_DMA, до 1024 пикселей),
@@ -118,6 +147,28 @@ static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "
 #endif
 
 static uint8_t *s_bufs[NUM_BUFS];
+
+static void freeBufs() {
+  for (int i = 0; i < NUM_BUFS; i++) {
+    if (s_bufs[i]) heap_caps_free(s_bufs[i]);
+    s_bufs[i] = nullptr;
+  }
+}
+
+// Все NUM_BUFS буферов под payload байт; не вышло — освободить уже взятые
+static bool allocBufs(uint32_t payload) {
+  const size_t pkt = sizeof(EspdHdr) + payload + ESPD_CRC_SIZE;
+  for (int i = 0; i < NUM_BUFS; i++) {
+    // Не DMA: кадр читает процессор (JPEGDEC), в DMA идут только собственные буферы вывода. Память без DMA-признака
+    // даёт ещё блоки (самый большой DMA-блок бывает вдвое меньше), нужные для больших буферов
+    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, pkt, MALLOC_CAP_8BIT);
+    if (!s_bufs[i]) {
+      freeBufs();
+      return false;
+    }
+  }
+  return true;
+}
 static QueueHandle_t s_freeQ;   // индексы свободных буферов
 static QueueHandle_t s_readyQ;  // индексы буферов с принятым FRAME
 
@@ -127,6 +178,7 @@ static volatile uint16_t s_W, s_H;
 // Счётчики меняют несколько задач → atomic
 struct Counters {
   std::atomic<uint32_t> shown{0}, dropped{0}, crcErr{0}, framingErr{0}, rxBytes{0}, shownLastSec{0}, udpLost{0};
+  std::atomic<uint32_t> rxFrames{0}, decErr{0}, nackSent{0};  // DIAG: кадров принято / не декодировано / NACK
 };
 static Counters s_cnt;
 
@@ -151,7 +203,10 @@ static volatile bool s_netChanged = false;
 // Сеть: NVS (задана по USB) важнее secrets.h. Меняет только wifi_task; остальные читают.
 static char s_ssid[33], s_pass[65];
 static volatile uint8_t s_wifiSource = ESPD_WIFI_SRC_NONE;
-static volatile uint8_t s_wifiState = ESPD_WIFI_OFF;
+static volatile uint8_t s_wifiState = ESPD_WIFI_STOPPED;  // радио включает wifi_task (см. «Wi-Fi и USB»)
+static volatile bool s_radioOn = false;      // меняет только wifi_task
+static volatile bool s_usbSeen = false;      // HELLO по USB уже был: ПК за кабелем
+static volatile bool s_wifiForced = false;   // радио включено командой с ПК — до следующего HELLO по USB
 static volatile uint8_t s_wifiReason = 0;
 static volatile uint32_t s_selfDisconnectMs = 0;  // когда мы сами разорвали связь (см. onWiFiEvent)
 
@@ -201,11 +256,11 @@ static void sendCaps(const Route &r) {
   c.height = s_H;
   c.rotation = tft.getRotation();
   // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
-  bool rawOk = BUF_PAYLOAD >= (uint32_t)s_W * s_H * 2;
+  bool rawOk = bufPayload() >= (uint32_t)s_W * s_H * 2;
   c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0);
   c.rx_buffers = NUM_BUFS;
   c.udp_pace = ESPD_UDP_PACE;
-  c.max_payload = BUF_PAYLOAD;  // больше буфер не примет: ПК снижает качество JPEG
+  c.max_payload = bufPayload();  // больше буфер не примет: ПК снижает качество JPEG
   strncpy(c.profile, PROFILE_NAME, sizeof(c.profile) - 1);
   strncpy(c.firmware, FW_NAME, sizeof(c.firmware) - 1);
   sendPacket(r, ESPD_CAPS, 0, &c, sizeof(c));
@@ -214,6 +269,18 @@ static void sendCaps(const Route &r) {
 static void sendAck(const Route &r, uint16_t frameId, uint8_t status, uint32_t decodeUs) {
   EspdAck a = {frameId, status, (uint8_t)uxQueueMessagesWaiting(s_freeQ), decodeUs};
   sendPacket(r, ESPD_ACK, frameId, &a, sizeof(a));
+}
+
+// Битый пакет по USB: сказать ПК сразу, а не молчать (иначе слот окна ACK висит до тайм-аута). p/len — то, что успел
+// собрать декодер: заголовок читаем, только если он целиком и с нашей магией
+static void sendRxError(const uint8_t *p, size_t len) {
+  if (len < sizeof(EspdHdr)) return;  // обрывок: не кадр (шум при старте, хвост после дыры)
+  const EspdHdr *h = (const EspdHdr *)p;
+  uint16_t fid = 0xFFFF;
+  if (h->magic[0] == ESPD_MAGIC0 && h->magic[1] == ESPD_MAGIC1 && h->version == ESPD_VERSION && h->type == ESPD_FRAME)
+    fid = h->frame_id;
+  s_cnt.nackSent++;
+  sendAck(USB_ROUTE, fid, ESPD_ACK_RX_ERROR, 0);
 }
 
 // ---------- Общая часть приёма ----------
@@ -255,6 +322,7 @@ static void releaseBuffer(int idx) {
 }
 
 static void pushFrame(int idx, const Route &r) {
+  s_cnt.rxFrames++;
   s_bufRoute[idx] = r;
   uint8_t i = idx;
   xQueueSend(s_readyQ, &i, portMAX_DELAY);
@@ -264,6 +332,23 @@ static void pushFrame(int idx, const Route &r) {
 static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *payload) {
   switch (h->type) {
     case ESPD_HELLO:
+#if HAVE_WIFI
+      // ПК за кабелем: Wi-Fi не нужен и мешает потоку (поиск точки, прерывания, куча) — wifi_task выключит радио
+      if (r.kind == ROUTE_USB) {
+        s_usbSeen = true;
+        s_wifiForced = false;
+#if HAVE_BUF_RESIZE && !defined(ESPD_WIFI_ALWAYS_ON)
+        if (!s_usbMode) {
+          // Не в режиме USB: перезагрузка с чистой кучей и большими буферами. Ответ CAPS — уже новой загрузкой
+          // (ПК повторяет HELLO каждые 0.5 с, ждёт 5 с)
+          LOG.println("[boot] HELLO по USB: перезагрузка в режим USB");
+          s_rtcMode = RTC_MODE_USB;
+          vTaskDelay(pdMS_TO_TICKS(100));
+          esp_restart();
+        }
+#endif
+      }
+#endif
       sendCaps(r);
       break;
     case ESPD_PING:
@@ -302,6 +387,41 @@ static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *paylo
   }
 }
 
+static uint32_t s_rxProcPeakUs;  // за период DIAG: самая долгая обработка порции в rx_task
+
+static void sendDiag() {
+  EspdDiag d = {};
+#if defined(ESPD_BOARD_ESP32_TFT35)
+  const UartLink::RxStats u = UartLink::takeStats(true);
+#else
+  const struct { uint32_t fifoOvf, ringFull, lineErr, ringPeak; } u = {};
+#endif
+  d.frames_rx = s_cnt.rxFrames;
+  d.decode_errors = s_cnt.decErr;
+  d.uart_fifo_ovf = u.fifoOvf;
+  d.uart_ring_full = u.ringFull;
+  d.uart_line_err = u.lineErr;
+  d.nack_sent = s_cnt.nackSent;
+  d.ring_peak = u.ringPeak;
+  d.rx_proc_peak_us = s_rxProcPeakUs;
+  d.min_free_heap = ESP.getMinFreeHeap();
+  d.largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+#if HAVE_WIFI
+  d.wifi_state = s_wifiState;
+#endif
+  d.buf_kb = (uint8_t)(bufPayload() / 1024);
+#if HAVE_BUF_RESIZE
+  d.buf_flags = s_bufFlags;
+  d.buf_largest_kb = s_bufLargestKb;
+#endif
+  s_rxProcPeakUs = 0;
+  sendPacket(USB_ROUTE, ESPD_DIAG, 0, &d, sizeof(d));
+  LOG.printf("[diag] rx=%u dec_err=%u nack=%u fifo_ovf=%u ring_full=%u line_err=%u ring_peak=%u proc_peak=%uus min_heap=%u largest=%u\n",
+             (unsigned)d.frames_rx, (unsigned)d.decode_errors, (unsigned)d.nack_sent, (unsigned)d.uart_fifo_ovf,
+             (unsigned)d.uart_ring_full, (unsigned)d.uart_line_err, (unsigned)d.ring_peak, (unsigned)d.rx_proc_peak_us,
+             (unsigned)d.min_free_heap, (unsigned)d.largest_block);
+}
+
 static void sendStats(uint32_t now, uint32_t dtMs) {
   EspdStats st = {};
   st.uptime_ms = now;
@@ -316,12 +436,13 @@ static void sendStats(uint32_t now, uint32_t dtMs) {
   st.udp_lost = (uint16_t)s_cnt.udpLost;
   s_cnt.shownLastSec = shown;
   sendPacket(USB_ROUTE, ESPD_STATS, 0, &st, sizeof(st));
+  sendDiag();
 #if HAVE_WIFI
   if (s_udpPeer.ip && now - s_udpPeerSeenMs < 5000) sendPacket(s_udpPeer, ESPD_STATS, 0, &st, sizeof(st));
   LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u udp_lost=%u rx=%uKB heap=%u rssi=%d\n",
                  st.fps_x100 / 100.0f, (unsigned)st.frames_shown, (unsigned)st.frames_dropped,
                  (unsigned)st.crc_errors, (unsigned)st.framing_errors, (unsigned)s_cnt.udpLost,
-                 (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap, (int)WiFi.RSSI());
+                 (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap, s_wifiState == ESPD_WIFI_CONNECTED ? (int)WiFi.RSSI() : 0);
 #else
   LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u rx=%uKB heap=%u\n", st.fps_x100 / 100.0f,
                  (unsigned)st.frames_shown, (unsigned)st.frames_dropped, (unsigned)st.crc_errors,
@@ -334,21 +455,26 @@ static void sendStats(uint32_t now, uint32_t dtMs) {
 #if HAVE_WIFI
 static void expireAssembly();
 #endif
+#if HAVE_BUF_RESIZE
+static void serviceBufResize(CobsDecoder &dec, int &cur);
+#endif
 
 static void rxTask(void *) {
   static uint8_t chunk[2048];
   CobsDecoder dec;
   int cur = takeBuffer(true);
-  dec.setBuffer(s_bufs[cur], BUF_PACKET);
+  dec.setBuffer(s_bufs[cur], bufPacket());
 
   uint32_t lastStats = millis();
   for (;;) {
     size_t n = Link::read(chunk, sizeof(chunk), 20);
     s_cnt.rxBytes += n;
+    const int64_t procT0 = esp_timer_get_time();
     for (size_t i = 0; i < n; i++) {
       CobsDecoder::Result r = dec.feed(chunk[i]);
       if (r == CobsDecoder::ERROR) {
         s_cnt.framingErr++;
+        sendRxError(s_bufs[cur], dec.length());
         continue;
       }
       if (r != CobsDecoder::PACKET) continue;
@@ -357,20 +483,29 @@ static void rxTask(void *) {
       size_t len = dec.length();
       if (!validPacket(p, len)) {
         s_cnt.framingErr++;
+        sendRxError(p, len);
         continue;
       }
       if (!crcOk(p, len)) {
         s_cnt.crcErr++;
+        sendRxError(p, len);
         continue;
       }
       const EspdHdr *h = (const EspdHdr *)p;
       if (h->type == ESPD_FRAME) {
         pushFrame(cur, USB_ROUTE);
         cur = takeBuffer(true);
-        dec.setBuffer(s_bufs[cur], BUF_PACKET);
+        dec.setBuffer(s_bufs[cur], bufPacket());
       } else {
         handleControl(USB_ROUTE, h, p + sizeof(EspdHdr));
       }
+    }
+#if HAVE_BUF_RESIZE
+    serviceBufResize(dec, cur);
+#endif
+    if (n) {
+      const uint32_t procUs = (uint32_t)(esp_timer_get_time() - procT0);
+      if (procUs > s_rxProcPeakUs) s_rxProcPeakUs = procUs;
     }
 
 #if HAVE_WIFI
@@ -418,6 +553,43 @@ static void expireAssembly() {
   xSemaphoreGive(s_asmMutex);
 }
 
+#if HAVE_BUF_RESIZE
+// Вернуть малые буферы кадров (Wi-Fi нужны ≥ ~60 КБ кучи). rx_task, между пакетами: все буферы, кроме приёмного,
+// свободны (render закончил, очередь пуста), сборки UDP нет. Не вышло за 3 с — отказ, радио не включается.
+static void serviceBufResize(CobsDecoder &dec, int &cur) {
+  if (s_bufReq != BUF_REQ_SHRINK || !dec.idle()) return;
+  const bool ready = uxQueueMessagesWaiting(s_freeQ) == NUM_BUFS - 1 && s_asm.idx < 0;
+  const bool giveUp = millis() - s_bufReqMs > 3000;
+  if (bufPayload() == BUF_PAYLOAD_SMALL) {
+    // уже малые
+  } else if (!ready && !giveUp) {
+    return;  // ещё не время: повторим на следующем проходе rx_task
+  } else if (ready) {
+    uint8_t i;
+    while (xQueueReceive(s_freeQ, &i, 0) == pdTRUE) {
+    }
+    freeBufs();
+    if (!allocBufs(BUF_PAYLOAD_SMALL)) {
+      LOG.println("[err] буферы кадров не пересозданы, перезагрузка");
+      ESP.restart();
+    }
+    s_bufPayload = BUF_PAYLOAD_SMALL;
+    s_usbMode = false;
+    s_bufFlags = (s_bufFlags & ~8) | 4;
+    for (uint8_t k = 1; k < NUM_BUFS; k++) xQueueSend(s_freeQ, &k, 0);
+    cur = 0;
+    dec.setBuffer(s_bufs[cur], bufPacket());
+    LOG.printf("[buf] буферы сжаты до %u Б payload, heap=%u largest=%u\n", (unsigned)BUF_PAYLOAD_SMALL,
+               (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  } else {
+    LOG.println("[buf] сжать буферы не удалось: заняты");
+    s_bufFlags |= 2;
+  }
+  s_bufReq = BUF_REQ_NONE;
+  xSemaphoreGive(s_bufDone);
+}
+#endif
+
 static void onFragment(const EspdHdr *h, const uint8_t *payload, const Route &r) {
   // Новый кадр — незавершённый предыдущий потерян
   if (s_asm.idx < 0 || h->frame_id != s_asm.fid) {
@@ -437,7 +609,7 @@ static void onFragment(const EspdHdr *h, const uint8_t *payload, const Route &r)
     memcpy(s_bufs[idx], h, sizeof(EspdHdr));
   }
   uint32_t off = (uint32_t)h->frag_idx * ESPD_UDP_FRAG;
-  if (h->frag_idx >= s_asm.cnt || off + h->len > BUF_PAYLOAD ||
+  if (h->frag_idx >= s_asm.cnt || off + h->len > bufPayload() ||
       (h->frag_idx + 1 < s_asm.cnt && h->len != ESPD_UDP_FRAG)) {
     s_cnt.framingErr++;
     return;
@@ -528,6 +700,7 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
       s_netChanged = true;
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      if (s_wifiState == ESPD_WIFI_STOPPED) break;  // радио остановили мы сами
       uint8_t reason = info.wifi_sta_disconnected.reason;
       uint8_t st = stateForReason(reason);
       // Наш же WiFi.disconnect() перед новой попыткой даёт ASSOC_LEAVE (8) или 36 — не ошибка связи
@@ -632,45 +805,130 @@ static void doScan() {
   if (resume) connectNow();
 }
 
+// ---------- Wi-Fi и USB ----------
+// Радио и работа по USB мешают друг другу: после загрузки или потери связи плата ищет точку доступа (WiFi.begin раз
+// в 5–10 с — сканирование всех каналов на ядре 0, где работает rx_task), занимает кучу и прерывания. Поэтому:
+//   * после включения ждём HELLO по USB ESPD_WIFI_BOOT_WAIT_MS: пришёл — ПК за кабелем, радио не включаем;
+//     не пришёл — плата питается отдельно, Wi-Fi стартует как раньше;
+//   * HELLO по USB позже (ПК подключился к уже работающей плате) радио выключает полностью (WIFI_MODE_NULL —
+//     куча и прерывания освобождаются);
+//   * по требованию: WIFI_SET с флагом START (а также настройка сети или поиск сетей) включает радио до следующего
+//     HELLO по USB, с флагом STOP — выключает и не даёт включиться само.
+#ifndef ESPD_WIFI_BOOT_WAIT_MS
+#define ESPD_WIFI_BOOT_WAIT_MS 3000
+#endif
+static bool s_udpUp = false;
+
+#if HAVE_BUF_RESIZE
+// Wi-Fi нужны ≥ ~60 КБ кучи — вернуть малые буферы кадров (rx_task сделает между пакетами)
+static bool shrinkBuffersForWifi() {
+  if (bufPayload() == BUF_PAYLOAD_SMALL) return true;
+  xSemaphoreTake(s_bufDone, 0);
+  s_bufReqMs = millis();
+  s_bufReq = BUF_REQ_SHRINK;
+  xSemaphoreTake(s_bufDone, pdMS_TO_TICKS(4000));
+  return bufPayload() == BUF_PAYLOAD_SMALL;
+}
+#endif
+
+static void radioStart(Preferences &prefs) {
+#if HAVE_BUF_RESIZE
+  if (!shrinkBuffersForWifi()) {
+    LOG.println("[wifi] малые буферы не вернулись — радио не включено");
+    s_wifiForced = false;
+    return;
+  }
+#endif
+  LOG.printf("[wifi] радио включается, heap=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.setSleep(false);         // без power save: меньше задержка и потери
+  WiFi.setAutoReconnect(false); // переподключаемся сами (ниже): встроенное сдаётся после долгой пропажи AP
+  if (!s_udpUp && s_udp.listen(ESPD_UDP_PORT)) {
+    s_udp.onPacket(onUdp);
+    s_udpUp = true;
+  }
+  s_radioOn = true;
+  loadCredentials(prefs);
+  connectNow();
+}
+
+static void radioStop() {
+  s_selfDisconnectMs = millis();
+  s_wifiState = ESPD_WIFI_STOPPED;
+  s_wifiReason = 0;
+  MDNS.end();
+  xSemaphoreTake(s_asmMutex, portMAX_DELAY);
+  dropAssembly();  // недособранный кадр UDP: ПК получит ACK и освободит слот
+  xSemaphoreGive(s_asmMutex);
+  s_udp.close();
+  s_udpUp = false;
+  s_udpPeer.ip = 0;
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  s_radioOn = false;  // только теперь: rx_task растит буферы, когда память Wi-Fi уже освобождена
+  s_netChanged = true;
+  LOG.printf("[wifi] радио выключено, heap=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
 static void wifiTask(void *) {
   Preferences prefs;
   prefs.begin("espdisp", false);
   WiFi.persistent(false);  // сеть храним сами (NVS "espdisp"), не в конфиге Wi-Fi ESP-IDF
   WiFi.onEvent(onWiFiEvent);
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setSleep(false);         // без power save: меньше задержка и потери
-  WiFi.setAutoReconnect(false); // переподключаемся сами (ниже): встроенное сдаётся после долгой пропажи AP
-  if (s_udp.listen(ESPD_UDP_PORT)) s_udp.onPacket(onUdp);
-  loadCredentials(prefs);
-  connectNow();
+  loadCredentials(prefs);  // сразу: WIFI_GET по USB показывает сохранённую сеть и при выключенном радио
 
   for (;;) {
     WifiCmd c;
-    if (xQueueReceive(s_wifiQ, &c, pdMS_TO_TICKS(500)) == pdTRUE) {
-      if (c.type == ESPD_WIFI_SET) {
-        if (c.set.flags & ESPD_WIFI_FORGET) {
-          prefs.remove("ssid");
-          prefs.remove("pass");
-          LOG.println("[wifi] сеть из NVS стёрта");
-        } else {
-          prefs.putString("ssid", c.set.ssid);
-          prefs.putString("pass", c.set.password);
-          LOG.printf("[wifi] новая сеть '%s' сохранена в NVS\n", c.set.ssid);
-        }
-        loadCredentials(prefs);
-        connectNow();
+    if (xQueueReceive(s_wifiQ, &c, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (c.type == ESPD_WIFI_GET) {
         sendWifiStatus();
-      } else if (c.type == ESPD_WIFI_SCAN) {
-        doScan();
+      } else if (c.type == ESPD_WIFI_SET && (c.set.flags & ESPD_WIFI_STOP)) {
+        s_wifiForced = false;
+        s_usbSeen = true;  // выключено намеренно: само не включится
+        if (s_radioOn) radioStop();
+        sendWifiStatus();
       } else {
-        sendWifiStatus();
+        // START, настройка сети, поиск — всё это требует радио
+        s_wifiForced = true;
+        if (!s_radioOn) radioStart(prefs);
+        if (!s_radioOn) {
+          sendWifiStatus();  // радио не включилось (нет памяти) — ПК увидит состояние «выключено»
+        } else if (c.type == ESPD_WIFI_SCAN) {
+          doScan();
+        } else if (c.set.flags & ESPD_WIFI_START) {
+          sendWifiStatus();
+        } else {
+          if (c.set.flags & ESPD_WIFI_FORGET) {
+            prefs.remove("ssid");
+            prefs.remove("pass");
+            LOG.println("[wifi] сеть из NVS стёрта");
+          } else {
+            prefs.putString("ssid", c.set.ssid);
+            prefs.putString("pass", c.set.password);
+            LOG.printf("[wifi] новая сеть '%s' сохранена в NVS\n", c.set.ssid);
+          }
+          loadCredentials(prefs);
+          connectNow();
+          sendWifiStatus();
+        }
       }
     }
+
+#ifdef ESPD_WIFI_ALWAYS_ON  // для замеров: радио работает всегда, как до режима «Wi-Fi по HELLO»
+    const bool want = true;
+#else
+    const bool want = s_wifiForced || (!s_usbSeen && millis() >= ESPD_WIFI_BOOT_WAIT_MS);
+#endif
+    if (want && !s_radioOn) radioStart(prefs);
+    else if (!want && s_radioOn) radioStop();
+
     // Переподключение: нет связи — новая попытка (роутер перезагрузился, ушли из зоны, неверный пароль).
     // Идущей попытке даём 10 с (WPA3/медленный DHCP), после ошибки — повтор через 5 с.
     uint32_t wait = s_wifiState == ESPD_WIFI_CONNECTING ? 10000 : 5000;
-    if (s_wifiSource != ESPD_WIFI_SRC_NONE && s_wifiState != ESPD_WIFI_CONNECTED &&
+    if (s_radioOn && s_wifiSource != ESPD_WIFI_SRC_NONE && s_wifiState != ESPD_WIFI_CONNECTED &&
         millis() - s_lastAttemptMs > wait) {
       connectNow();
     }
@@ -784,6 +1042,7 @@ static void outTask(void *) {
     }
     busyUs += (uint32_t)(esp_timer_get_time() - t0);
     if (it.status == ESPD_ACK_OK) s_cnt.shown++;
+    else s_cnt.decErr++;
     // В ACK — время медленного этапа конвейера: по нему ПК оценивает загрузку платы
     sendAck(it.route, it.fid, it.status,
             ESPD_BENCH == 2 ? busyUs : ESPD_BENCH >= 3 ? it.decodeUs : max(it.decodeUs, busyUs));
@@ -972,6 +1231,7 @@ static void drawSplash() {
   switch (s_wifiState) {
     case ESPD_WIFI_CONNECTED: tft.printf("WiFi: %s", WiFi.localIP().toString().c_str()); break;
     case ESPD_WIFI_OFF: tft.print("WiFi: not set (" LINK_NAME ")"); break;
+    case ESPD_WIFI_STOPPED: tft.print("WiFi: off"); break;
     case ESPD_WIFI_NO_AP: tft.printf("WiFi: no %.12s", s_ssid); break;
     case ESPD_WIFI_AUTH_FAIL: tft.print("WiFi: bad password"); break;
     default: tft.printf("WiFi: %.14s...", s_ssid); break;
@@ -1060,6 +1320,7 @@ static void renderTask(void *) {
     xQueueSend(s_outQ, &it, portMAX_DELAY);
 #else
     if (ok) s_cnt.shown++;
+    else s_cnt.decErr++;
     sendAck(r, fid, ok ? ESPD_ACK_OK : ESPD_ACK_DECODE_ERROR, us);
 #endif
   }
@@ -1120,15 +1381,35 @@ void setup() {
   }
   s_freeQ = xQueueCreate(NUM_BUFS, 1);
   s_readyQ = xQueueCreate(NUM_BUFS, 1);
-  for (uint8_t i = 0; i < NUM_BUFS; i++) {
-    s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, BUF_PACKET, MALLOC_CAP_DMA);
-    if (!s_bufs[i]) {
-      fatal("no RAM for frame buffer %u (%u B), heap=%u, largest=%u", i, (unsigned)BUF_PACKET,
-            (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-      return;
+#if HAVE_BUF_RESIZE
+  s_bufDone = xSemaphoreCreateBinary();
+#endif
+#if HAVE_BUF_RESIZE
+  // Режим USB — после перезагрузки по HELLO (см. объявления выше). Метка живёт одну загрузку.
+  s_usbMode = esp_reset_reason() == ESP_RST_SW && s_rtcMode == RTC_MODE_USB;
+  s_rtcMode = 0;
+  if (s_usbMode) {
+    bool big = false;
+    for (uint32_t c = BUF_PAYLOAD_USB; c > BUF_PAYLOAD_SMALL && !big; c -= 4096) {
+      if (!allocBufs(c)) continue;
+      if (ESP.getFreeHeap() >= USB_HEAP_RESERVE) {
+        s_bufPayload = c;
+        big = true;
+      } else {
+        freeBufs();
+      }
     }
-    xQueueSend(s_freeQ, &i, 0);
+    s_bufFlags = big ? 8 : 9;  // 9: буферы побольше не нашлись — остались малые
+    s_usbSeen = true;          // ПК за кабелем: радио не стартует само
+    s_bufLargestKb = (uint8_t)min<size_t>(255, heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024);
   }
+#endif
+  if (!s_bufs[0] && !allocBufs(BUF_PAYLOAD_SMALL)) {
+    fatal("no RAM for frame buffers (%u B x %d), heap=%u, largest=%u", (unsigned)bufPacket(), NUM_BUFS,
+          (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return;
+  }
+  for (uint8_t i = 0; i < NUM_BUFS; i++) xQueueSend(s_freeQ, &i, 0);
 #if OUT_PIPELINE
   s_outQ = xQueueCreate(8, sizeof(OutItem));
   s_outIdle = xSemaphoreCreateBinary();
@@ -1159,7 +1440,7 @@ void setup() {
   xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
 #endif
   LOG.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u (largest %u), wifi=%d\n", FW_NAME, PROFILE_NAME, s_W, s_H,
-             NUM_BUFS, (unsigned)BUF_PACKET, (unsigned)ESP.getFreeHeap(),
+             NUM_BUFS, (unsigned)bufPacket(), (unsigned)ESP.getFreeHeap(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), HAVE_WIFI);
 }
 

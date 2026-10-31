@@ -93,6 +93,7 @@
       <input id="netHost" placeholder="espdisp.local или 192.168.1.84" spellcheck="false" autocomplete="off">
       <button id="netGo" class="primary">Подключить</button>
       <button id="netFind">Искать снова</button>
+      <button id="wifiPower" disabled title="По USB плата сама выключает Wi-Fi — он мешает потоку. Работает при подключении платы по USB">Включить wifi</button>
       <button id="netCancel">Закрыть</button>
     </div>
     <div class="hint">Плата должна быть в той же сети, что и компьютер (сеть задаётся по USB — блок «Wi-Fi платы» ниже).
@@ -159,6 +160,8 @@
       </div>
       <div class="hint">Сеть сохраняется в памяти платы (NVS), переживает перезагрузку и перепрошивку и важнее
         include/secrets.h. Настройка — только по USB; пароль плата обратно не отдаёт.
+        По USB плата радио не использует: при подключении оно выключается (так поток стабильнее). «Включить wifi» (блок «Плата по Wi-Fi»
+        выше) — запустить Wi-Fi на время работы с платой; следующее подключение по USB выключит его снова.
         «Забыть сеть» — вернуться к include/secrets.h (если он был при сборке). Пустой пароль — открытая сеть.
         После подключения трансляция по Wi-Fi: <code>python -m espdisp --host espdisp.local</code>.</div>
     </div>
@@ -805,13 +808,14 @@ function report(dt, acc, capT) {
 
 // ---------- Wi-Fi платы ----------
 
-const wifiBtns = ["wifiRefresh", "wifiScan", "wifiSave", "wifiForget"];
+const wifiBtns = ["wifiRefresh", "wifiPower", "wifiScan", "wifiSave", "wifiForget"];
 function wifiEnable(on) { for (const id of wifiBtns) $(id).disabled = !on; }
 
 function showWifi(w, err) {
   const el = $("wifiState");
   if (err) { el.textContent = err; el.className = "err"; return; }
   el.textContent = espd.describeWifi(w);
+  $("wifiPower").textContent = w.state === espd.WIFI_STOPPED ? "Включить wifi" : "Выключить wifi";
   el.className = w.state === espd.WIFI_CONNECTED ? "ok"
     : [espd.WIFI_NO_AP, espd.WIFI_AUTH_FAIL, espd.WIFI_OFF].includes(w.state) ? "err" : "warn";
   if (!$("wifiSsid").value && w.ssid) $("wifiSsid").value = w.ssid;
@@ -848,6 +852,14 @@ async function wifiAction(fn) {
 }
 
 $("wifiRefresh").onclick = () => wifiAction(wifiRefresh);
+$("wifiPower").onclick = () => wifiAction(async () => {
+  const on = (await link.wifiStatus()).state === espd.WIFI_STOPPED;
+  let w = await link.wifiCtl(on);
+  log(on ? "Wi-Fi: включается…" : "Wi-Fi: выключен");
+  if (on) w = await wifiWait();
+  showWifi(w);
+  if (on) log(`Wi-Fi: ${espd.describeWifi(w)}`);
+});
 $("wifiShow").onchange = () => { $("wifiPass").type = $("wifiShow").checked ? "text" : "password"; };
 $("wifiList").onchange = () => { if ($("wifiList").value) $("wifiSsid").value = $("wifiList").value; $("wifiPass").focus(); };
 

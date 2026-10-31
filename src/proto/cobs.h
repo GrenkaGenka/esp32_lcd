@@ -52,6 +52,9 @@ class CobsDecoder {
 
   size_t length() const { return _lastLen; }
 
+  // Между пакетами (после разделителя, байт следующего ещё не было): буфер можно заменить
+  bool idle() const { return !_started; }
+
  private:
   void put(uint8_t b) {
     if (_len < _cap) _out[_len++] = b;

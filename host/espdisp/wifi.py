@@ -5,6 +5,11 @@
   python -m espdisp.wifi --port COM9 --ssid MyNet          # пароль спросит скрыто (не попадёт в историю)
   python -m espdisp.wifi --port COM9 --ssid Guest --open   # открытая сеть без пароля
   python -m espdisp.wifi --port COM9 --forget              # стереть сеть из платы (останется include/secrets.h, если есть)
+  python -m espdisp.wifi --port COM9 --on                  # включить радио (до следующего подключения по USB)
+  python -m espdisp.wifi --port COM9 --off                 # выключить радио и не включать само
+
+По USB плата Wi-Fi не использует: после HELLO радио выключено (мешает потоку), без HELLO ~3 с после включения платы
+оно стартует само. Настройка сети и поиск включают радио на время работы с платой.
 
 Сеть хранится в NVS платы и переживает перепрошивку приложения; она важнее include/secrets.h.
 Команды принимаются только по USB. Пароль плата обратно не отдаёт.
@@ -44,6 +49,8 @@ def main():
     g.add_argument("--ssid", help="задать сеть (имя)")
     g.add_argument("--scan", action="store_true", help="найти сети вокруг платы")
     g.add_argument("--forget", action="store_true", help="стереть сеть из NVS платы")
+    g.add_argument("--on", action="store_true", help="включить радио платы (до следующего HELLO по USB)")
+    g.add_argument("--off", action="store_true", help="выключить радио платы и не включать его само")
     ap.add_argument("--password", help="пароль (лучше не указывать — спросит скрыто)")
     ap.add_argument("--open", action="store_true", help="открытая сеть без пароля")
     ap.add_argument("--timeout", type=float, default=20, help="сколько ждать подключения, с")
@@ -62,6 +69,10 @@ def main():
                 print("  сетей не найдено")
             for r in nets:
                 print(f"  {r.rssi:4d} дБм  кан {r.channel:2d}  {'WPA ' if r.secure else 'откр'}  {r.ssid or '(скрытая)'}")
+            return 0
+        if args.on or args.off:
+            st = dev.wifi_ctl(start=args.on)
+            print(f"[wifi] {st.describe()}")
             return 0
         if args.forget:
             st = dev.wifi_set("", forget=True)

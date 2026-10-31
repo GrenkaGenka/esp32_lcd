@@ -5,17 +5,19 @@
 export const HELLO = 1, CAPS = 2, FRAME = 3, ACK = 4, STATS = 5, CONFIG = 6, PING = 7, PONG = 8;
 // Настройка Wi-Fi платы — только по USB
 export const WIFI_SET = 9, WIFI_STATUS = 10, WIFI_GET = 11, WIFI_SCAN = 12, WIFI_SCAN_RESULT = 13;
-export const WIFI_FORGET = 1, SCAN_LAST = 1, SCAN_EMPTY = 2;
-export const WIFI_OFF = 0, WIFI_CONNECTING = 1, WIFI_CONNECTED = 2, WIFI_NO_AP = 3, WIFI_AUTH_FAIL = 4, WIFI_DISCONNECTED = 5;
+export const DIAG = 14; // плата -> ПК, только по USB; страница пока не разбирает
+export const WIFI_FORGET = 1, WIFI_START = 2, WIFI_STOP = 4, SCAN_LAST = 1, SCAN_EMPTY = 2;
+export const WIFI_OFF = 0, WIFI_CONNECTING = 1, WIFI_CONNECTED = 2, WIFI_NO_AP = 3, WIFI_AUTH_FAIL = 4, WIFI_DISCONNECTED = 5,
+  WIFI_STOPPED = 6;
 export const WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
-  "связь потеряна, переподключение"];
+  "связь потеряна, переподключение", "радио выключено"];
 export const WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "задана по USB"];
 export const ENC_RAW565 = 0, ENC_JPEG = 1;
 // Два JPEG (верх и низ) для декода на двух ядрах платы — страница пока шлёт один (ENC_JPEG); пара к ESPD_ENC_JPEG_SPLIT
 export const ENC_JPEG_SPLIT = 2;
 // FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 export const FRAME_SCALE_MASK = 0x03, FRAME_SCALE_MAX = 2;
-export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2;
+export const ACK_OK = 0, ACK_DECODE_ERROR = 1, ACK_DROPPED = 2, ACK_RX_ERROR = 3;
 // Скорость serial: UART-мост платы (ESP32 + CP2102, ESPD_UART_BAUD); USB Serial/JTAG (C6/C3) её не использует
 export const SERIAL_BAUD = 1500000;
 const HDR_SIZE = 24, VERSION = 2;
@@ -126,8 +128,10 @@ export function parseStats(p) {
   };
 }
 
-/** WIFI_SET: flags u8, ssid[33], password[65] = 99 Б (EspdWifiSet в include/proto.h). */
-export function wifiSetPayload(ssid, password = "", forget = false) {
+/** WIFI_SET: flags u8, ssid[33], password[65] = 99 Б (EspdWifiSet в include/proto.h).
+ *  flags (WIFI_START / WIFI_STOP) — включить / выключить радио платы, сеть в пакете не нужна. */
+export function wifiSetPayload(ssid, password = "", forget = false, flags = 0) {
+  if (flags) { const p = new Uint8Array(99); p[0] = flags; return p; }
   const enc = new TextEncoder();
   const sb = enc.encode(ssid), pb = enc.encode(password);
   if (!forget && (sb.length < 1 || sb.length > 32)) throw new Error("имя сети: 1–32 байта");
@@ -252,6 +256,15 @@ class BaseLink {
   async wifiSet(ssid, password, forget = false) {
     const payload = wifiSetPayload(ssid, password, forget);
     const got = this._waitWifi(2000);
+    await this.sendPacket(WIFI_SET, payload);
+    return got;
+  }
+
+  /** Включить (start) или выключить радио платы. По USB плата сама выключает Wi-Fi на HELLO; START возвращает его
+   *  до следующего HELLO. Включение сжимает буферы кадров, поэтому ответ ждём дольше. */
+  async wifiCtl(start) {
+    const payload = wifiSetPayload("", "", false, start ? WIFI_START : WIFI_STOP);
+    const got = this._waitWifi(5000);
     await this.sendPacket(WIFI_SET, payload);
     return got;
   }

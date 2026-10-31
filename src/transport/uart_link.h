@@ -30,4 +30,14 @@ void unlockTx();
 // Сколько раз кольцо приёма переполнялось (данные потеряны) — диагностика
 uint32_t rxOverflows();
 
+// Диагностика приёма. Накопительные счётчики — с begin(); ringPeak — пик байт в кольце с прошлого takeStats(true).
+// Вызывать из той же задачи, что read() (rx_task): счётчики обновляет read()
+struct RxStats {
+  uint32_t fifoOvf;   // переполнение FIFO 128 Б: прерывание не успело — байты потеряны
+  uint32_t ringFull;  // кольцо приёма полно: rx_task не читал — байты потеряны
+  uint32_t lineErr;   // ошибки кадра / чётности / break на линии (скорость не сошлась, помехи)
+  uint32_t ringPeak;
+};
+RxStats takeStats(bool resetPeak);
+
 }  // namespace UartLink

@@ -37,6 +37,8 @@ assert.deepEqual([0, 1, 2, 3].map(() => a.update(0, 0.97)), [95, 95, 95, 95]);
 // Wi-Fi: байты от host/espdisp/proto.py
 assert.equal(toHex(espd.wifiSetPayload("Дом-5G", "secret123")), "00d094d0bed0bc2d35470000000000000000000000000000000000000000000000007365637265743132330000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
 assert.throws(() => espd.wifiSetPayload("net", "short"));
+assert.equal(espd.wifiSetPayload("", "", false, espd.WIFI_STOP).length, 99);  // управление радио без сети
+assert.equal(espd.wifiSetPayload("", "", false, espd.WIFI_START)[0], 2);
 const ws = espd.parseWifiStatus(hex("0202cd06c0a8014d00000000d094d0bed0bc000000000000000000000000000000000000000000000000000000"));
 assert.deepEqual([ws.state, ws.source, ws.rssi, ws.channel, ws.ip, ws.ssid], [2, 2, -51, 6, "192.168.1.77", "Дом"]);
 const sr = espd.parseScanResult(hex("020301ba0b01d0a1d0b5d182d18c00000000000000000000000000000000000000000000000000"));

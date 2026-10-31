@@ -15,10 +15,13 @@ VERSION = 2
 HELLO, CAPS, FRAME, ACK, STATS, CONFIG, PING, PONG = range(1, 9)
 # Настройка Wi-Fi платы — только по USB
 WIFI_SET, WIFI_STATUS, WIFI_GET, WIFI_SCAN, WIFI_SCAN_RESULT = range(9, 14)
-WIFI_FORGET = 1  # флаг WIFI_SET: стереть сеть из NVS
-WIFI_OFF, WIFI_CONNECTING, WIFI_CONNECTED, WIFI_NO_AP, WIFI_AUTH_FAIL, WIFI_DISCONNECTED = range(6)
+DIAG = 14  # плата -> ПК раз в секунду (только по USB): диагностика канала и платы
+# флаги WIFI_SET: стереть сеть из NVS / включить радио / выключить радио (без сети в пакете)
+WIFI_FORGET, WIFI_START, WIFI_STOP = 1, 2, 4
+(WIFI_OFF, WIFI_CONNECTING, WIFI_CONNECTED, WIFI_NO_AP, WIFI_AUTH_FAIL, WIFI_DISCONNECTED,
+ WIFI_STOPPED) = range(7)
 WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "подключено", "сеть не найдена", "неверный пароль",
-                    "связь потеряна, переподключение"]
+                    "связь потеряна, переподключение", "радио выключено"]
 WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "NVS (задана по USB)"]
 SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
@@ -27,17 +30,20 @@ ENC_RAW565, ENC_JPEG = 0, 1
 ENC_JPEG_SPLIT = 2
 # FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
 FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
-ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED = 0, 1, 2
+ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED, ACK_RX_ERROR = 0, 1, 2, 3
+ACK_UNKNOWN_ID = 0xFFFF  # ACK_RX_ERROR: заголовок битого пакета не разобрать
 
 HDR = struct.Struct("<2sBBHBBHHHHBBHI")  # 24 байта
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 ACK_FMT = struct.Struct("<HBBI")
 STATS_FMT = struct.Struct("<IIIIIIIHH")
+DIAG_FMT = struct.Struct("<10IBBBB")
 WIFI_SET_FMT = struct.Struct("<B33s65s")
 WIFI_STATUS_FMT = struct.Struct("<BBbB4sB3x33s")
 WIFI_SCAN_FMT = struct.Struct("<BBBbBB33s")
 
 assert HDR.size == 24
+assert DIAG_FMT.size == 44  # = static_assert в proto.h
 assert (WIFI_SET_FMT.size, WIFI_STATUS_FMT.size, WIFI_SCAN_FMT.size) == (99, 45, 39)  # = static_assert в proto.h
 
 
@@ -86,6 +92,24 @@ class Stats:
     free_heap: int
     fps: float
     udp_lost: int = 0
+
+
+@dataclass
+class Diag:
+    frames_rx: int  # накопительные — с загрузки платы
+    decode_errors: int
+    uart_fifo_ovf: int
+    uart_ring_full: int
+    uart_line_err: int
+    nack_sent: int
+    ring_peak: int  # за период (с прошлого DIAG)
+    rx_proc_peak_us: int
+    min_free_heap: int
+    largest_block: int
+    wifi_state: int
+    buf_kb: int  # размер приёмного буфера платы, КБ
+    buf_flags: int = 0  # последняя смена размера: 1 — нет памяти, 2 — не дождались, 4 — состоялась
+    buf_largest_kb: int = 0  # самый большой свободный блок перед выделением, КБ
 
 
 @dataclass
@@ -220,12 +244,20 @@ def parse_stats(p: Packet) -> Stats:
     return Stats(up, shown, drop, crc, frm, rxb, heap, fps / 100, udp_lost)
 
 
+def parse_diag(p: Packet) -> Diag:
+    *v, wifi, buf_kb, flags, largest = DIAG_FMT.unpack(p.payload[: DIAG_FMT.size])
+    return Diag(*v, wifi, buf_kb, flags, largest)
+
+
 def _cstr(b: bytes) -> str:
     return b.split(b"\0")[0].decode("utf-8", "replace")
 
 
-def wifi_set_payload(ssid: str, password: str = "", forget=False) -> bytes:
+def wifi_set_payload(ssid: str, password: str = "", forget=False, flags=0) -> bytes:
+    """flags — WIFI_START / WIFI_STOP: управление радио без сети (ssid пустой)."""
     sb, pb = ssid.encode("utf-8"), password.encode("utf-8")
+    if flags:
+        return WIFI_SET_FMT.pack(flags, b"", b"")
     if not forget and not 1 <= len(sb) <= 32:
         raise ValueError("имя сети: 1–32 байта UTF-8")
     if len(pb) > 64 or 0 < len(pb) < 8:

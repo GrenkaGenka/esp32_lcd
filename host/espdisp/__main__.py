@@ -23,6 +23,7 @@ import sys
 from . import proto
 from .capture import open_source
 from .link import open_link
+from .runlog import RunLog
 from .screens import Target, list_monitors, list_windows, primary_monitor, set_dpi_aware
 from .stream import Streamer
 
@@ -62,7 +63,8 @@ def main():
     ap.add_argument("--list", action="store_true", help="показать мониторы и окна и выйти")
     ap.add_argument("--find", action="store_true", help="найти платы в локальной сети и выйти")
     ap.add_argument("--source", default="dxcam" if sys.platform == "win32" else "mss",
-                    choices=["test", "test-heavy", "mss", "dxcam"])
+                    choices=["test", "test-heavy", "text", "mss", "dxcam"],
+                    help="text — воспроизводимый экран: прокрутка текста исходников + градиент (для замеров)")
     ap.add_argument("--monitor", type=int, help="номер монитора с 1 (см. --list), по умолчанию главный")
     ap.add_argument("--region", help="x,y,w,h — область монитора (или окна при --window)")
     ap.add_argument("--window", help="захват окна: часть заголовка, имя процесса или hwnd 0x...")
@@ -85,6 +87,9 @@ def main():
     ap.add_argument("--fps", type=float, default=30)
     ap.add_argument("--inflight", type=int, default=2, help="кадров без ACK «в полёте»")
     ap.add_argument("--duration", type=float, default=0, help="секунд, 0 = бесконечно")
+    ap.add_argument("--log-dir", help="куда писать журнал прогона (.log и .csv), по умолчанию logs/ в корне проекта")
+    ap.add_argument("--tag", default="", help="метка в имени файлов журнала")
+    ap.add_argument("--no-log", action="store_true", help="не писать журнал в файлы")
     args = ap.parse_args()
 
     sys.stdout.reconfigure(errors="replace")  # заголовки окон бывают с символами вне кодировки консоли
@@ -125,8 +130,12 @@ def main():
             target = Target(args.monitor, region, args.window, client=not args.window_frame)
         print(f"[host] захват: {target.describe()}")
     src = open_source(args.source, target)
+    rl = None if args.no_log else RunLog(args.log_dir, args.tag or (f"c{args.port}" if args.port else "udp"))
+    if rl:
+        print(f"[host] журнал: {rl.path_log} и {rl.path_csv}")
     st = Streamer(dev, src, args.enc, args.quality, args.subsampling, args.fps, args.inflight, args.mode,
-                  not args.no_adaptive, args.rotate, scale=args.scale.bit_length() - 1, split=args.split, optimize=not args.no_optimize)
+                  not args.no_adaptive, args.rotate, log=rl.log if rl else print, scale=args.scale.bit_length() - 1,
+                  split=args.split, optimize=not args.no_optimize, on_row=rl.row if rl else None)
     try:
         st.run(args.duration)
     except KeyboardInterrupt:
@@ -134,6 +143,8 @@ def main():
     finally:
         dev.close()
         src.close()
+        if rl:
+            rl.close()
 
 
 if __name__ == "__main__":

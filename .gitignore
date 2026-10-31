@@ -22,3 +22,4 @@ include/secrets.h
 # Python venv for host tools
 host/.venv/
 __pycache__/
+logs/

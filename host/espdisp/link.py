@@ -17,11 +17,19 @@ from . import proto
 class BaseLink:
     expire_s = 0.5  # ACK старше считаем потерянным (нижняя граница, см. _expire)
     EXPIRE_LAT_K = 2.5  # и не раньше, чем через 2.5 × средней задержки ACK
+    # Канал без перестановок (UART): плата отвечает на кадры по порядку, поэтому ACK кадра X означает, что более
+    # старые кадры, чей ACK не пришёл, потеряны — слот окна освобождаем сразу, не ждём тайм-аута
+    ordered = False
 
     def __init__(self):
         self.caps = None
         self.stats = None
         self.stats_t = 0.0
+        self.diag = None  # последний Diag (только USB)
+        self.diag_t = 0.0
+        # Накопительные счётчики потерь кадров (для строки статистики хоста; take_counters() отдаёт приращение)
+        self.cnt = dict(expired=0, lost_order=0, nack=0, nack_unmatched=0)
+        self._cnt_prev = dict(self.cnt)
         self.inflight = {}  # frame_id -> время отправки
         self.acks = []  # (Ack, задержка от отправки, с; время прихода perf_counter)
         self._lat = None  # средняя задержка ACK, с (EWMA) — для порога «ACK потерян»
@@ -78,6 +86,15 @@ class BaseLink:
             raise TimeoutError("нет ответа на WIFI_SET")
         return self.wifi
 
+    def wifi_ctl(self, start, timeout=2.0):
+        """Включить (start=True) или выключить радио платы. По USB плата сама выключает Wi-Fi на HELLO;
+        START возвращает его до следующего HELLO."""
+        self._wifi_evt.clear()
+        self.send_packet(proto.WIFI_SET, proto.wifi_set_payload("", flags=proto.WIFI_START if start else proto.WIFI_STOP))
+        if not self._wifi_evt.wait(timeout):
+            raise TimeoutError("нет ответа на WIFI_SET")
+        return self.wifi
+
     def wifi_scan(self, timeout=15.0):
         self._scan, self._scan_evt = [], threading.Event()
         self.send_packet(proto.WIFI_SCAN)
@@ -106,9 +123,26 @@ class BaseLink:
                 self.acks.append((ack, now - t if t else None, now))
                 if t and ack.status == proto.ACK_OK:
                     self._lat = now - t if self._lat is None else 0.9 * self._lat + 0.1 * (now - t)
+                if ack.status == proto.ACK_RX_ERROR:
+                    # Плата получила битый пакет: слот освобождаем сразу. Заголовок битого не разобрать
+                    # (0xFFFF) — по порядку канала это самый старый кадр в полёте
+                    if t is not None:
+                        self.cnt["nack"] += 1
+                    elif ack.frame_id == proto.ACK_UNKNOWN_ID and self.inflight:
+                        del self.inflight[min(self.inflight, key=self.inflight.get)]
+                        self.cnt["nack_unmatched"] += 1
+                elif self.ordered and t is not None and ack.status in (proto.ACK_OK, proto.ACK_DECODE_ERROR):
+                    # ACK_DROPPED шлётся при вытеснении, мимо очереди показа — порядка не нарушает только OK/ошибка декода
+                    old = [f for f, ts in self.inflight.items() if ts < t]
+                    for f in old:
+                        del self.inflight[f]
+                    self.cnt["lost_order"] += len(old)
         elif pkt.type == proto.STATS:
             self.stats = proto.parse_stats(pkt)
             self.stats_t = time.perf_counter()
+        elif pkt.type == proto.DIAG:
+            self.diag = proto.parse_diag(pkt)
+            self.diag_t = time.perf_counter()
         elif pkt.type == proto.WIFI_STATUS:
             self.wifi = proto.parse_wifi_status(pkt)
             self._wifi_evt.set()
@@ -130,6 +164,7 @@ class BaseLink:
                 expire = self._expire()
                 for fid in [f for f, t in self.inflight.items() if now - t > expire]:
                     del self.inflight[fid]
+                    self.cnt["expired"] += 1
                 if len(self.inflight) < window:
                     return True
             time.sleep(0.0005)
@@ -149,8 +184,22 @@ class BaseLink:
             a, self.acks = self.acks, []
         return a
 
+    def take_counters(self):
+        """Приращение счётчиков потерь с прошлого вызова: expired — ACK не пришёл за порог (слот освобождён по
+        тайм-ауту), lost_order — старше полученного ACK (канал по порядку), nack — плата сообщила о битом пакете."""
+        with self._lock:
+            cur = dict(self.cnt)
+        d = {k: cur[k] - self._cnt_prev[k] for k in cur}
+        self._cnt_prev = cur
+        return d
+
 
 class SerialLink(BaseLink):
+    ordered = True
+    # По проводу задержка ACK — десятки миллисекунд (кадр ~100 мс), а потеря — редкость: ждать 0.5 с незачем
+    expire_s = 0.35
+    EXPIRE_LAT_K = 2.0
+
     def __init__(self, port, baud=proto.SERIAL_BAUD):
         super().__init__()
         self.port = port
