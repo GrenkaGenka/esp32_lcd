@@ -44,8 +44,10 @@ class Bus_ParlioC6 : public lgfx::IBus {
   };
 
   static constexpr uint32_t SRC_HZ = 240000000;  // PARLIO_CLK_SRC_PLL_F240M
-  static constexpr size_t CACHE_SIZE = 8192;
-  static constexpr size_t REPEAT_SIZE = 30720;      // кратно 2, 3 и 4: кадр 480×320 RGB565 — 10 передач
+  // Кэш и узор заливки — только для рисования LovyanGFX (кадры JPEG идут из полос tft35_parlio без копии); малые —
+  // ради кучи под Wi-Fi в espdisp: заливка экрана — 40 передач вместо 10 (+~0.5 мс)
+  static constexpr size_t CACHE_SIZE = 4096;
+  static constexpr size_t REPEAT_SIZE = 7680;       // кратно 2, 3 и 4
   static constexpr size_t MAX_CHUNK = 65532;        // PARLIO_LL_TX_MAX_BYTES_PER_FRAME 0xFFFF, кратно 4
   static constexpr size_t QUEUE_DEPTH = 16;
   static constexpr size_t BB_MAX = 64;              // короче — ногодрыгом: команды, параметры, короткие линии

@@ -26,10 +26,14 @@ def check(name, cond, info=""):
     print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" — {info}" if info else ""))
 
 
+nacks = []  # ACK_RX_ERROR (прошивка 0.6+): плата сообщает о битом пакете — не ответ на кадр
+
+
 def wait_acks(dev, n, timeout=3.0):
     got, end = [], time.time() + timeout
     while len(got) < n and time.time() < end:
-        got += dev.take_acks()
+        for a in dev.take_acks():
+            (nacks if a[0].status == proto.ACK_RX_ERROR else got).append(a)
         time.sleep(0.01)
     return got
 
@@ -53,19 +57,25 @@ def main():
     caps = dev.connect()
     W, H = caps.width, caps.height
     check("HELLO -> CAPS", W > 0 and H > 0, f"{caps.firmware}, {caps.profile}, {W}x{H}, mask {caps.enc_mask:#x}")
+    # RAW — весь экран, если он помещается в буфер платы, иначе полоса на всю ширину (3.5" 480x320 = 300 КБ при
+    # буферах 48 КБ: CAPS без RAW565, но кадр RAW меньшего размера плата выводит)
+    RH = H if W * H * 2 <= caps.max_payload else caps.max_payload // (2 * W)
+    RAW = W * RH * 2
+    if RH != H:
+        print(f"[info] RAW-кадры — полоса {W}x{RH}: весь экран {W * H * 2} Б больше буфера {caps.max_payload} Б")
 
     payload = bytes(range(1, 60)) + b"\x00\x00"
     dev.send(proto.build(proto.PING, payload, frame_id=77))
     time.sleep(0.3)
     check("PING -> PONG (эхо с нулями)", any(p[0] == payload for p in dev.pongs))
 
-    def frame(fid, data, enc=proto.ENC_RAW565, w=W, h=H):
+    def frame(fid, data, enc=proto.ENC_RAW565, w=W, h=RH):
         dev.send_frame(fid, data, w, h, enc)
 
     for fid, name, data in [
-        (1, "RAW чёрный (все нули)", b"\x00" * (W * H * 2)),
-        (2, "RAW белый (все 0xFF)", b"\xff" * (W * H * 2)),
-        (3, "RAW случайный", os.urandom(W * H * 2)),
+        (1, "RAW чёрный (все нули)", b"\x00" * RAW),
+        (2, "RAW белый (все 0xFF)", b"\xff" * RAW),
+        (3, "RAW случайный", os.urandom(RAW)),
     ]:
         frame(fid, data)
         acks = wait_acks(dev, 1)
@@ -75,25 +85,26 @@ def main():
     img = Image.new("RGB", (W, H), (200, 30, 30))
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=95, subsampling=2)
-    frame(4, buf.getvalue(), proto.ENC_JPEG)
+    frame(4, buf.getvalue(), proto.ENC_JPEG, h=H)
     acks = wait_acks(dev, 1)
     check("JPEG кадр -> ACK OK", len(acks) == 1 and acks[0][0].status == proto.ACK_OK,
           f"decode {acks[0][0].decode_us / 1000:.1f} мс" if acks else "нет ACK")
 
     s0 = wait_stats(dev, 0)
     # Битый CRC: портим байт данных до COBS-кодирования
-    good = proto.build(proto.FRAME, b"\x12" * (W * H * 2), 5, 0, 0, W, H, proto.ENC_RAW565)
+    good = proto.build(proto.FRAME, b"\x12" * RAW, 5, 0, 0, W, RH, proto.ENC_RAW565)
     raw = bytearray(proto.cobs_decode(good[:-1]))
     raw[100] ^= 0x40
     dev.send(proto.cobs_encode(bytes(raw)) + b"\x00")
+    n0 = len(nacks)
     acks = wait_acks(dev, 1, 1.0)
     s1 = wait_stats(dev, s0.uptime_ms + 900)
-    check("битый CRC -> без ACK, crc_errors+1", not acks and s1.crc_errors == s0.crc_errors + 1,
-          f"crc {s0.crc_errors}->{s1.crc_errors}")
+    check("битый CRC -> без ACK OK (NACK можно), crc_errors+1", not acks and s1.crc_errors == s0.crc_errors + 1,
+          f"crc {s0.crc_errors}->{s1.crc_errors}, NACK {len(nacks) - n0}")
 
     # Мусор (как лог IDF в USB-консоли) + валидный кадр: ресинхронизация по 0x00
     dev.send(b"I (1234) wifi: garbage log line\r\n\x00")
-    frame(6, os.urandom(W * H * 2))
+    frame(6, os.urandom(RAW))
     acks = wait_acks(dev, 1)
     s2 = wait_stats(dev, s1.uptime_ms + 900)
     check("мусор + кадр -> ресинхронизация, ACK OK", len(acks) == 1 and acks[0][0].status == proto.ACK_OK)
@@ -107,7 +118,7 @@ def main():
 
     # Залп 8 кадров без ожидания: каждый должен получить ACK (OK или DROPPED), лишние вытесняются
     for fid in range(100, 108):
-        frame(fid, os.urandom(W * H * 2))
+        frame(fid, os.urandom(RAW))
     acks = wait_acks(dev, 8, 6.0)
     st = [a[0].status for a in acks]
     ids = sorted(a[0].frame_id for a in acks)

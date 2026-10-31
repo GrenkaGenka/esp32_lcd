@@ -5,6 +5,8 @@
 //   ESP32-C6 + ST7735 (по умолчанию): канал — USB Serial/JTAG, логи — UART0
 //   -DESPD_BOARD_ESP32_TFT35: ESP32-WROOM-32 + 3.5" 320×480 ILI9486 (docs/tft35_esp32.md):
 //     канал — UART0 через CP2102 (ESPD_UART_BAUD), логи — UART1 TX на PIN_LOG_TX
+//   -DESPD_BOARD_C6_TFT35: ESP32-C6 + тот же шилд на PARLIO (docs/c6_migration.md): канал — USB Serial/JTAG,
+//     логи — UART0; вывод — полосами на всю ширину (display/tft35_parlio.hpp), окно один раз на кадр
 //
 // rx_task (prio 5):  serial -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
@@ -68,6 +70,16 @@ static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
 #ifndef ESPD_UART_BAUD
 #define ESPD_UART_BAUD 1500000
 #endif
+#elif defined(ESPD_BOARD_C6_TFT35)
+#include "display/lgfx_tft35_c6.hpp"
+#include "display/tft35_parlio.hpp"
+#include "transport/usb_jtag_link.h"
+namespace Link = UsbJtagLink;
+static LGFX_TFT35_C6 tft;
+static const char *const PROFILE_NAME = "ili9486_320x480";
+static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
+#define LOG Serial0
+#define LINK_NAME "USB"
 #else
 #include "display/lgfx_st7735.hpp"
 #include "transport/usb_jtag_link.h"
@@ -139,7 +151,7 @@ static_assert(BUF_PAYLOAD_SMALL >= ESPD_UDP_FRAG && BUF_PAYLOAD_SMALL <= ESPD_MA
 // Два декодера (кадр ESPD_ENC_JPEG_SPLIT) — только с конвейером вывода: оба кладут полосы в одну очередь out_task
 #define DUAL_DECODE OUT_PIPELINE
 
-// Замер этапов (только при OUT_PIPELINE), время в ACK: 0 — медленный этап (как обычно); 1 — чистый декод, полосы
+// Замер этапов (при OUT_PIPELINE; на ESPD_BOARD_C6_TFT35 — 1 и 2), время в ACK: 0 — медленный этап (как обычно); 1 — чистый декод, полосы
 // не выводятся (экран не меняется); 2 — чистое время вывода полос (CPU out_task, без ожиданий);
 // 3 / 4 — кадр из двух JPEG: декод верха (ядро 1) / низа (ядро 0), с выводом
 #ifndef ESPD_BENCH
@@ -1077,6 +1089,12 @@ static int jpegDraw(JPEGDRAW *d) {
   xSemaphoreTake(dec->halfFree, portMAX_DELAY);
   return 1;
 }
+#elif defined(ESPD_BOARD_C6_TFT35)
+// Кусок полосы MCU — в полосу экрана (копия: половина буфера JPEGDEC свободна сразу); полоса уходит по DMA сама
+static int jpegDraw(JPEGDRAW *d) {
+  if (ESPD_BENCH == 1) return 1;
+  return Tft35Parlio::put(d->x, d->y, d->iWidthUsed, d->iHeight, d->iWidth, d->pPixels) ? 1 : 0;
+}
 #else
 static int jpegDraw(JPEGDRAW *d) {
   const Dec *dec = (const Dec *)d->pUser;
@@ -1102,6 +1120,10 @@ static bool openJpeg(Dec &d, const uint8_t *p, uint32_t len, int w) {
   return true;
 }
 
+#if defined(ESPD_BOARD_C6_TFT35)
+static uint32_t s_outCpuUs;  // ESPD_BENCH 2: CPU вывода полос последнего кадра (без ожиданий шины)
+#endif
+
 static bool decodeOpened(Dec &d, int x, int y, uint8_t s) {
   d.x = x;
   d.y = y;
@@ -1111,6 +1133,14 @@ static bool decodeOpened(Dec &d, int x, int y, uint8_t s) {
   xSemaphoreTake(d.halfFree, portMAX_DELAY);
   xSemaphoreGive(d.halfFree);
   int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
+#elif defined(ESPD_BOARD_C6_TFT35)
+  tft.startWrite();
+  Tft35Parlio::resetStats();
+  int ok = Tft35Parlio::beginFrame(tft, x, y, d.jpeg.getWidth(), d.jpeg.getHeight(), s) &&
+           d.jpeg.decode(0, 0, JPEG_USES_DMA) == 1;
+  Tft35Parlio::finish();
+  tft.endWrite();
+  s_outCpuUs = Tft35Parlio::stats().cpuUs;
 #else
   tft.startWrite();
   int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
@@ -1321,7 +1351,14 @@ static void renderTask(void *) {
 #else
     if (ok) s_cnt.shown++;
     else s_cnt.decErr++;
+#if defined(ESPD_BOARD_C6_TFT35)
+    if (ESPD_BENCH == 2 && enc != ESPD_ENC_RAW565) us = s_outCpuUs;
+#endif
     sendAck(r, fid, ok ? ESPD_ACK_OK : ESPD_ACK_DECODE_ERROR, us);
+#if defined(ESPD_BOARD_C6_TFT35)
+    // Ядро одно, а декод идёт подряд кадр за кадром: без паузы IDLE не получит CPU (его проверяет task WDT)
+    vTaskDelay(1);
+#endif
 #endif
   }
 }
@@ -1362,6 +1399,11 @@ void setup() {
   esp_log_set_vprintf(uartVprintf);  // ESP-IDF лог — только в UART логов, не в канал данных
 
   tft.init();
+#if defined(ESPD_BOARD_C6_TFT35)
+  if (!Tft35Parlio::begin(tft)) LOG.println("[err] no RAM for tft35_parlio bands");
+  LOG.printf("[boot] after display: heap=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+#endif
   tft.setRotation(PROFILE_ROTATION);
   s_W = tft.width();
   s_H = tft.height();

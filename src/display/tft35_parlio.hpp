@@ -79,7 +79,7 @@ static inline void sendStrip() {
 
 // Кадр w×h пикселей источника в (x, y), растянутый в 2^s раз. false — шире экрана
 static inline bool beginFrame(LGFX_TFT35_C6 &tft, int x, int y, int w, int h, uint8_t s) {
-  if (w <= 0 || h <= 0 || (w << s) > MAX_W) return false;
+  if (!s_band[1] || w <= 0 || h <= 0 || (w << s) > MAX_W) return false;
   s_bus = &tft.bus();
   s_w = w;
   s_s = s;
