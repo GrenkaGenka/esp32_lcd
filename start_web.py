@@ -7,6 +7,8 @@
 Файл самодостаточный: страница (web/index.html, espd.js, encoder.js) вшита внутрь. Нужен только Python 3.8+
 (стандартная библиотека), venv, пакеты и папка web/ не нужны. Если рядом лежит web/ (разработка в проекте) —
 берётся она; вшитую копию обновляет host/tools/embed_web.py.
+Страница одним файлом (host/tools/build_web_single.py -> espdisp_web.html) — для правки и отладки вне проекта:
+положить рядом с этим скриптом (берётся первой) или указать --page путь/espdisp_web.html; правки видны по F5.
 Web Serial есть только в Chromium-браузерах (Chrome, Edge) и только на https/localhost; ES-модули страницы
 не грузятся с file://, поэтому нужен локальный сервер. Если сервер на этом порту уже запущен — просто открываем страницу.
 
@@ -36,6 +38,7 @@ import webbrowser
 import zlib
 
 WEB_DIR = pathlib.Path(__file__).resolve().parent / "web"  # если есть — приоритетнее вшитой копии
+PAGE = pathlib.Path(__file__).resolve().parent / "espdisp_web.html"  # страница одним файлом — приоритетнее всего; --page
 UDP_PORT = 5005  # = ESPD_UDP_PORT в include/proto.h
 HOSTNAME = "espdisp.local"
 
@@ -555,7 +558,9 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
 
 
 def load_asset(name):
-    """Байты файла страницы: из web/ рядом (если есть), иначе вшитая копия. None — нет такого файла."""
+    """Байты файла страницы: страница одним файлом, web/ рядом или вшитая копия. None — нет такого файла."""
+    if PAGE.is_file():
+        return PAGE.read_bytes() if name == "index.html" else None
     if (WEB_DIR / "index.html").is_file():
         f = (WEB_DIR / name).resolve()
         return f.read_bytes() if f.is_file() and WEB_DIR.resolve() in f.parents else None
@@ -737,7 +742,14 @@ def main():
     ap.add_argument("--chromium", action="store_true",
                     help="открыть в Chrome/Edge, а не в браузере по умолчанию (USB через Web Serial есть только там)")
     ap.add_argument("--discover", action="store_true", help="только найти платы в сети и выйти")
+    ap.add_argument("--page", type=pathlib.Path, metavar="FILE",
+                    help="раздавать страницу одним файлом (host/tools/build_web_single.py) вместо web/ и вшитой")
     args = ap.parse_args()
+    global PAGE
+    if args.page:
+        if not args.page.is_file():
+            sys.exit(f"[web] нет файла {args.page}")
+        PAGE = args.page.resolve()
     if args.discover:
         devs = discover()
         print(f"[web] интерфейсы: {', '.join(local_ipv4()) or 'нет'}")
@@ -759,7 +771,9 @@ def main():
             open_page(url, args.chromium)
         return
 
-    print(f"[web] {url}  ({'папка ' + str(WEB_DIR) if (WEB_DIR / 'index.html').is_file() else 'вшитая страница'})")
+    source = ("файл " + str(PAGE) if PAGE.is_file() else
+              "папка " + str(WEB_DIR) if (WEB_DIR / "index.html").is_file() else "вшитая страница")
+    print(f"[web] {url}  ({source})")
     print("[web] Не закрывайте это окно, пока идёт трансляция. Ctrl+C — выход.")
     if not args.no_open:
         open_page(url, args.chromium)
