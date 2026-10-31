@@ -10,6 +10,7 @@
 // Кэш — два буфера по CACHE_SIZE: пока один уходит по DMA, заполняется второй. Заливка (writeDataRepeat) —
 // один буфер с узором, отправленный нужное число раз. writeBytes(use_dma) из памяти DMA — без копии: буфер
 // не трогать до wait() (как pushImageDMA в LovyanGFX). Чтения нет (RD на шилде не подключён).
+// Конца передачи задача ждёт на семафоре из прерывания конца, а не опросом: ядро у C6 одно, приёму USB нужен CPU.
 // ============================================================
 #pragma once
 
@@ -26,6 +27,8 @@
 #include <esp_rom_gpio.h>
 #include <esp_rom_sys.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <soc/gpio_reg.h>
 #include <soc/gpio_sig_map.h>
 
@@ -85,6 +88,8 @@ class Bus_ParlioC6 : public lgfx::IBus {
     _repeat = (uint8_t *)heap_caps_malloc(REPEAT_SIZE, MALLOC_CAP_DMA);
     if (!_repeat) return false;
     _repeatBytes = 0;
+    if (!_doneSem) _doneSem = xSemaphoreCreateBinary();
+    if (!_doneSem) return false;
     return createUnit();
   }
 
@@ -315,8 +320,10 @@ class Bus_ParlioC6 : public lgfx::IBus {
 
   static bool IRAM_ATTR onDone(parlio_tx_unit_handle_t, const parlio_tx_done_event_data_t *, void *ctx) {
     auto *self = (Bus_ParlioC6 *)ctx;
-    self->_done = self->_done + 1;  // пишет только ISR
-    return false;
+    self->_done = self->_done + 1;  // пишет только ISR; счётчик — до выдачи семафора
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(self->_doneSem, &woken);
+    return woken == pdTRUE;
   }
 
   // Вывод n байт: кратная 4 часть (если n >= BB_MAX) — DMA, остальное — ногодрыгом после конца DMA.
@@ -371,11 +378,16 @@ class Bus_ParlioC6 : public lgfx::IBus {
     esp_rom_gpio_connect_out_signal(_cfg.pin_cs, PARL_TX_DATA15_IDX, true, false);  // valid, инверсия: CS
   }
 
-  // Передача 64 КБ на 20 МГц — 3.3 мс; дольше 100 мс — колбэк конца не пришёл: лог и выход, не зависать
+ public:  // ожидания — и для вывода кадра полосами (tft35_parlio.hpp)
+  // Передача 64 КБ на 20 МГц — 3.3 мс; дольше 100 мс — колбэк конца не пришёл: лог и выход, не зависать.
+  // Ожидание блокирует задачу на семафоре конца (лишняя выдача — только лишний круг проверки)
+  bool seqDone(uint32_t seq) const { return (int32_t)(_done - seq) >= 0; }
   void waitSeq(uint32_t seq) {
     const int64_t t0 = esp_timer_get_time();
-    while ((int32_t)(_done - seq) < 0) {
+    const bool block = !_hook && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && !xPortInIsrContext();
+    while (!seqDone(seq)) {
       if (_hook) _hook(_hookCtx);
+      else if (block) xSemaphoreTake(_doneSem, pdMS_TO_TICKS(20));
       if (esp_timer_get_time() - t0 > (_hook ? 2000000 : 100000)) {
         esp_rom_printf("[parlio] timeout: issued %u done %u wait %u\n", (unsigned)_issued, (unsigned)_done,
                        (unsigned)seq);
@@ -394,6 +406,7 @@ class Bus_ParlioC6 : public lgfx::IBus {
       if (_hook) _hook(_hookCtx);
   }
 
+ private:
   void setDc(uint_fast8_t level) {
     if (_dc == level) return;
     flush();
@@ -420,6 +433,7 @@ class Bus_ParlioC6 : public lgfx::IBus {
   uint32_t _dmaFlip = 0;
   uint32_t _issued = 0;
   volatile uint32_t _done = 0;
+  SemaphoreHandle_t _doneSem = nullptr;
   uint_fast8_t _dc = 1;
   uint32_t _tbl[256];
   uint32_t _dataMask = 0, _wrMask = 0, _csMask = 0;
