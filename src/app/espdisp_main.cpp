@@ -77,7 +77,7 @@ static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
 namespace Link = UsbJtagLink;
 static LGFX_TFT35_C6 tft;
 static const char *const PROFILE_NAME = "ili9486_320x480";
-static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
+static constexpr uint8_t PROFILE_ROTATION = 3;  // альбомная 480×320, перевёрнута на 180° относительно WROOM
 #define LOG Serial0
 #define LINK_NAME "USB"
 #else

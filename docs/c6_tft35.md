@@ -16,6 +16,10 @@
 | COM8 | мост CH343 → UART0: логи на 115200 |
 | Шилд | «3.5" TFT LCD Shield» для Arduino UNO: ILI9486, 8 бит 8080, только запись (буферы 74x245) |
 
+Распиновка ESP32-C6-DevKitC-1 (основная):
+
+![ESP32-C6-DevKitC-1 pinout](img/esp32c6-devkitc1-pinout.png)
+
 ## Подключение
 
 | Шилд | GPIO C6 |
