@@ -190,7 +190,7 @@ python -m espdisp --host espdisp.local
 ```
 
 Сеть — `docs/wifi.md`. Скорость UART **1.5 Мбод** — максимум CP2102 (у него фиксированная таблица скоростей; 2 Мбод драйвер молча подменяет
-медленной, тест T3). У ПК (`--baud`, `proto.SERIAL_BAUD`, `SERIAL_BAUD` в `web/espd.js` → `host/tools/embed_web.py`) та же.
+медленной, тест T3). У ПК (`--baud`, `proto.SERIAL_BAUD`, `SERIAL_BAUD` в `espdisp-web/web/espd.js`) та же.
 
 При старте плата пишет в UART0 на 115200 загрузчик ROM и строку `[espdisp] espdisp 0.6, heap=…; UART0 -> 1500000 baud, bench 0`,
 затем переключает UART0 на канал данных; хост этот мусор отбрасывает (COBS + CRC). Если старт не удался (нет памяти
@@ -208,7 +208,7 @@ python -m espdisp --host espdisp.local
 | Wi-Fi | фрагменты UDP по 1400 Б **парами с паузой 4 мс** (CAPS.udp_pace = 0x42); мощность 11 дБм (`ESPD_WIFI_TX_POWER`) |
 | Растяжение | `FRAME.flags` биты 0–1: кадр 240×160 / 120×80 растягивается ×2 / ×4 при выводе DMA; хост — `--scale 2/4`, веб-страница — «Разрешение» |
 | Замеры этапов | `-DESPD_BENCH=N` (через `PLATFORMIO_BUILD_FLAGS`): 1 — чистый декод, 2 — вывод, 3/4 — верх/низ кадра из двух JPEG (`docs/tests_tft35.md`, T5, T6) |
-| Протокол | **ESPD v2**: x/y/w/h — 16 бит, len — 32 бита (заголовок 24 Б). Синхронно: `include/proto.h`, `host/espdisp/proto.py`, `web/espd.js`, `start_web.py`; векторы — `host/tools/make_web_vectors.py`. С v1 не совместим |
+| Протокол | **ESPD v2**: x/y/w/h — 16 бит, len — 32 бита (заголовок 24 Б). Синхронно: `include/proto.h`, `host/espdisp/proto.py`, `espdisp-web/web/espd.js`, `espdisp-web/start_web.py`. С v1 не совместим |
 | Сборка без Wi-Fi | `env:espdisp_tft35_nowifi` (`-DESPD_NO_WIFI`) |
 
 Память: после init дисплея свободно ~290 КБ, но кусками (самый большой блок ~98 КБ). Три буфера по 48 КБ не помещаются.
@@ -277,7 +277,7 @@ Wi-Fi (темп 0x42): ~10 fps большую часть времени, про�
 - **Wi-Fi теряет пачки больших датаграмм** даже с пустым обработчиком UDP: пачка 8 × 1400 Б — 37% потерь, 4 × 1400 Б — 0%.
   Узкое место — приём Wi-Fi в ядре Arduino для ESP32 (`ESP_WIFI_STATIC_RX_BUFFER_NUM=8`, код приёма не в IRAM).
   Не помогли: мощность 19.5 дБм, отказ от 802.11n. Помогли: QIO 80 МГц и темп пар по 4 мс. Исправление — `custom_sdkconfig`.
-- **Порог «ACK потерян»** — не меньше 2.5 × средней задержки ACK (`_expire` в `host/espdisp/link.py`, то же в `web/espd.js`):
+- **Порог «ACK потерян»** — не меньше 2.5 × средней задержки ACK (`_expire` в `host/espdisp/link.py`, то же в `espdisp-web/web/espd.js`):
   при фиксированных 250 мс медленная плата получала лавину повторов.
 - Ядро 0 при полной загрузке (вывод + низ кадра из двух JPEG) может не отдать CPU задаче IDLE — task WDT: `vTaskDelay(1)`
   после кадра у `out_task` и после каждого JPEG у `dec_task`.

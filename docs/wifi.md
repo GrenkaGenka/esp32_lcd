@@ -16,13 +16,13 @@ python -m espdisp.wifi --port COM13                   # состояние: се
 python -m espdisp.wifi --port COM13 --forget          # стереть сеть из платы → снова include/secrets.h
 ```
 
-Или на странице `python start_web.py` → «Плата по USB» → блок «Wi-Fi платы» (с этой платой не проверено).
+Или на странице `python espdisp-web/start_web.py` → «Плата по USB» → блок «Wi-Fi платы» (с этой платой не проверено).
 
 ## Трансляция по Wi-Fi
 
 - Программа: `python -m espdisp --find` — платы в сети; `python -m espdisp --host auto` — подключиться к найденной;
   `--host espdisp.local` или `--host <IP>` — явно.
-- Страница: `python start_web.py` → «Плата по Wi-Fi» (с этой платой не проверено).
+- Страница: `python espdisp-web/start_web.py` → «Плата по Wi-Fi» (с этой платой не проверено).
 - Поиск: широковещательный HELLO на UDP 5005 с каждого сетевого интерфейса, плата отвечает CAPS со своего адреса
   (плюс `espdisp.local` через mDNS). Плату не видно — проверьте, что она в той же сети и сеть не «гостевая» с изоляцией клиентов.
 

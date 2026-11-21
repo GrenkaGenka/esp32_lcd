@@ -1,4 +1,4 @@
-"""Протокол ESPD v2 — пара к include/proto.h и web/espd.js (менять синхронно!).
+"""Протокол ESPD v2 — пара к include/proto.h и espdisp-web/web/espd.js (менять синхронно!).
 
 Пакет = заголовок (24 Б) + payload + CRC32 (zlib, little-endian, по заголовку и payload).
 v2: x/y/w/h — 16 бит, len — 32 бита (дисплеи больше 255 px).

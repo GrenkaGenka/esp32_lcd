@@ -362,7 +362,7 @@ def _local_ipv4():
 
 def discover(timeout=1.2):
     """Платы в локальной сети: широковещательный HELLO с каждого интерфейса, ответ — CAPS.
-    Возвращает [(ip, Caps)]. Пара к discover() в start_web.py."""
+    Возвращает [(ip, Caps)]. Пара к discover() в espdisp-web/start_web.py."""
     hello, socks = proto.build_raw(proto.HELLO), []
     for ip in _local_ipv4() or ["0.0.0.0"]:
         try:

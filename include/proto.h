@@ -1,6 +1,6 @@
 // ============================================================
 // Протокол ESPD v2: ПК <-> ESP32 (docs/tft35_esp32.md, «Как устроено»)
-// Пара на ПК: host/espdisp/proto.py и web/espd.js — менять синхронно!
+// Пара на ПК: host/espdisp/proto.py и espdisp-web/web/espd.js — менять синхронно!
 // v2 (ветка tft35): x/y/w/h 16 бит, len 32 бита — для дисплеев больше 255 px; заголовок 24 Б.
 //
 // Пакет = EspdHdr (24 Б) + payload[len] + CRC32 (4 Б, zlib/IEEE, по hdr+payload)
