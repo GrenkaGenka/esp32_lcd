@@ -36,7 +36,7 @@ static constexpr uint8_t ST7789_SPI_MODE = 3;
 // сдвигает окно на 80 сама). Цвета — с инверсией (INVON), порядок RGB (MADCTL 0). 40 МГц — осторожный старт;
 // паспортный максимум записи ST7789 — 62.5 МГц, делитель C3 даёт 80 / N: 40 или 80 (80 — за паспортом, проверять `spi 80`)
 static constexpr DisplayProfile DISPLAY_PROFILE = {
-    "st7789_240x240", 240, 240, 240, 320, 0, 0, true, false, 0, 40000000, ST7789_SPI_MODE};
+    "st7789_240x240", 240, 240, 240, 320, 0, 0, true, false, 3, 40000000, ST7789_SPI_MODE};
 #else
 #error "Не выбран профиль дисплея: добавьте -DDISPLAY_PROFILE_ST7789_240X240 в build_flags"
 #endif

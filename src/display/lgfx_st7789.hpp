@@ -65,6 +65,17 @@ class LGFX_ST7789 : public lgfx::LGFX_Device {
   void setSpiClock(uint32_t hz) { _bus.setClock(hz); }
   uint32_t spiClock(void) const { return _bus.getClock(); }
 
+  // Режим SPI (0…3) на лету: шину освободить, сменить режим, снова init() панели — для подбора на живом модуле
+  void setSpiMode(uint8_t mode) {
+    _bus.release();
+    auto cfg = _bus.config();
+    cfg.spi_mode = mode;
+    _bus.config(cfg);
+  }
+
+  // Отпустить SPI-шину: пины можно использовать как обычные GPIO; вернуть — init()
+  void releaseBus(void) { _bus.release(); }
+
   // Порядок цветов RGB/BGR — для подбора профиля на живом модуле
   void setRgbOrder(bool rgb) {
     auto cfg = _panel.config();

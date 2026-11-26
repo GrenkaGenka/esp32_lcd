@@ -2,13 +2,13 @@
 // Пины ESP32-C3 SuperMini + модуль ST7789 240×240 (SPI) — docs/c3_st7789.md
 //
 // Выведены GPIO0–10, 20, 21. Strapping: 2, 8, 9 (8 — светодиод, 9 — кнопка BOOT); GPIO18/19 — USB (не выведены);
-// GPIO20/21 — UART0 (логи, внешний адаптер). SPI2 на C3 выведен через IO_MUX на 6/7/10: быстрый путь без матрицы GPIO.
+// GPIO20/21 — UART0 (логи, внешний адаптер). SPI2 на C3 выведен через IO_MUX на 6/7/10 (быстрый путь без матрицы GPIO, до 80 МГц); MOSI здесь на GPIO5 — до 40 МГц.
 // ============================================================
 #pragma once
 
 // --- Дисплей (SPI2) ---
 #define PIN_TFT_SCK   6   // IO_MUX FSPICLK;  вывод модуля SCL / SCK
-#define PIN_TFT_MOSI  7   // IO_MUX FSPID;    вывод модуля SDA / MOSI
+#define PIN_TFT_MOSI  5   // через матрицу GPIO (до 40 МГц); вывод модуля SDA / MOSI. IO_MUX-пин FSPID — GPIO7, на этой плате мёртвый
 #define PIN_TFT_DC    4   // вывод модуля DC / A0 / RS
 #define PIN_TFT_RST   3   // вывод модуля RES / RST
 // CS: у 7-выводных модулей 240×240 (GND VCC SCL SDA RES DC BLK) вывода CS нет — он сидит на GND внутри модуля,
@@ -24,7 +24,5 @@
 #endif
 
 // --- Плата ---
-#define PIN_LED       8   // синий светодиод, горит при LOW; strapping (при загрузке должен быть HIGH)
-#define PIN_BOOT_BTN  9   // кнопка BOOT, к GND; strapping
 #define PIN_UART0_TX  21  // логи Serial0 — внешний USB-UART адаптер (RX адаптера)
 #define PIN_UART0_RX  20

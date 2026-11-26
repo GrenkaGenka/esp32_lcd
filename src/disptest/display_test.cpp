@@ -293,12 +293,37 @@ static void handle(String line) {
   else if (cmd == "inv") { tft.invertDisplay(arg.toInt() != 0); Serial.printf("[inv] %d\n", arg.toInt() != 0); }
   else if (cmd == "rgb") { tft.setRgbOrder(arg.toInt() != 0); drawBars(); Serial.printf("[rgb] rgb_order=%d\n", tft.rgbOrder()); }
   else if (cmd == "spi") { tft.setSpiClock((uint32_t)(arg.toFloat() * 1e6f)); Serial.printf("[spi] %.2f МГц\n", tft.spiClock() / 1e6); }
+  else if (cmd == "mode") {
+    tft.setSpiMode(arg.toInt() & 3);
+    bool ok = tft.init();
+    tft.setRotation(DISPLAY_PROFILE.rotation);
+    Serial.printf("[mode] SPI mode %d, init %s\n", arg.toInt() & 3, ok ? "ok" : "FAIL");
+    drawBars();
+  }
+  else if (cmd == "pins") {
+    // Проверка проводки мультиметром/светодиодом: по очереди каждый пин 3 с HIGH (3.3 В), затем 1 с LOW
+    static const struct { int pin; const char *name; } list[] = {
+        {PIN_TFT_SCK, "SCL"}, {PIN_TFT_MOSI, "SDA"}, {PIN_TFT_DC, "DC"}, {PIN_TFT_RST, "RES"}};
+    tft.releaseBus();
+    for (auto &p : list) {
+      pinMode(p.pin, OUTPUT);
+      digitalWrite(p.pin, HIGH);
+      Serial.printf("[pins] %s (GPIO%d): HIGH 3 с\n", p.name, p.pin);
+      delay(3000);
+      digitalWrite(p.pin, LOW);
+      delay(1000);
+    }
+    bool ok = tft.init();
+    tft.setRotation(DISPLAY_PROFILE.rotation);
+    Serial.printf("[pins] готово, init %s\n", ok ? "ok" : "FAIL");
+    drawBars();
+  }
   else if (cmd == "bench") runBench();
   else if (cmd == "anim") runAnim(arg.length() ? arg.toInt() : 200);
   else if (cmd == "tour") runTour();
   else if (cmd == "gram") drawGram();
   else if (cmd == "restore") { tft.restoreGeometry(); tft.setRotation(DISPLAY_PROFILE.rotation); drawFrame(); }
-  else Serial.println("cmd: bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | spi MHz | bench | anim N | tour | gram | restore");
+  else Serial.println("cmd: bars | mode N | pins | frame | detail | rot N | inv 0|1 | rgb 0|1 | spi MHz | bench | anim N | tour | gram | restore");
 }
 
 void setup() {

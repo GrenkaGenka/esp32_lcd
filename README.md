@@ -7,7 +7,7 @@
 
 ## Быстрый старт
 
-1. Подключить дисплей (SCL→6, SDA→7, DC→4, RES→3, VCC/BLK→3V3, GND; у 8-выводного модуля CS→10 и `-DST7789_HAS_CS`) —
+1. Подключить дисплей (SCL→6, SDA→5, DC→4, RES→3, VCC/BLK→3V3, GND; у 8-выводного модуля CS→10 и `-DST7789_HAS_CS`) —
    таблица и режим SPI в [docs/c3_st7789.md](docs/c3_st7789.md).
 2. Проверить дисплей: `pio run -e disptest -t upload`, монитор — `pio device monitor -e disptest --port COM12`.
 3. Прошить поток: `pio run -e espdisp -t upload`.
