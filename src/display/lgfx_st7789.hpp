@@ -1,5 +1,5 @@
 // ============================================================
-// LovyanGFX: ST7735 на SPI2 с DMA, параметры — из профиля дисплея
+// LovyanGFX: ST7789 (240×240 и др.) на SPI2 с DMA, параметры — из профиля дисплея (display_profile.h)
 // ============================================================
 #pragma once
 
@@ -9,13 +9,13 @@
 #include "board_pins.h"
 #include "display_profile.h"
 
-class LGFX_ST7735 : public lgfx::LGFX_Device {
+class LGFX_ST7789 : public lgfx::LGFX_Device {
  public:
-  LGFX_ST7735(void) {
+  LGFX_ST7789(void) {
     {
       auto cfg = _bus.config();
       cfg.spi_host = SPI2_HOST;
-      cfg.spi_mode = 0;
+      cfg.spi_mode = DISPLAY_PROFILE.spi_mode;
       cfg.freq_write = DISPLAY_PROFILE.spi_hz;
       cfg.freq_read = 8000000;
       cfg.spi_3wire = false;
@@ -48,13 +48,24 @@ class LGFX_ST7735 : public lgfx::LGFX_Device {
       _panel.config(cfg);
     }
     setPanel(&_panel);
+#if PIN_TFT_BL >= 0
+    {
+      auto cfg = _light.config();
+      cfg.pin_bl = PIN_TFT_BL;
+      cfg.invert = false;
+      cfg.freq = 12000;
+      cfg.pwm_channel = 0;
+      _light.config(cfg);
+      _panel.setLight(&_light);
+    }
+#endif
   }
 
   // Частота записи SPI, применяется со следующей транзакции
   void setSpiClock(uint32_t hz) { _bus.setClock(hz); }
   uint32_t spiClock(void) const { return _bus.getClock(); }
 
-  // Порядок цветов RGB/BGR и инверсия — для подбора профиля на живом модуле
+  // Порядок цветов RGB/BGR — для подбора профиля на живом модуле
   void setRgbOrder(bool rgb) {
     auto cfg = _panel.config();
     cfg.rgb_order = rgb;
@@ -81,6 +92,9 @@ class LGFX_ST7735 : public lgfx::LGFX_Device {
   }
 
  private:
-  lgfx::Panel_ST7735S _panel;
+  lgfx::Panel_ST7789 _panel;
   lgfx::Bus_SPI _bus;
+#if PIN_TFT_BL >= 0
+  lgfx::Light_PWM _light;
+#endif
 };

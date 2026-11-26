@@ -1,28 +1,28 @@
 # Wi-Fi платы
 
-Плата подключается к сети из своей памяти (NVS), куда сеть записывается **по проводу** (UART, COM13); если там пусто —
+Плата подключается к сети из своей памяти (NVS), куда сеть записывается **по проводу** (USB, COM12 — ESP32-C3 SuperMini); если там пусто —
 из `include/secrets.h` (необязателен, задаётся при сборке); если нет ни того, ни другого — Wi-Fi не включается,
 на экране «WiFi: not set».
 
 ## Задать сеть
 
-Командой (из папки `host`, плата подключена кабелем, COM13 не занят другой программой):
+Командой (из папки `host`, плата подключена кабелем, COM12 не занят другой программой):
 
 ```
-python -m espdisp.wifi --port COM13 --scan            # какие сети видит плата
-python -m espdisp.wifi --port COM13 --ssid MyNet      # пароль спросит скрыто (не попадёт в историю команд)
-python -m espdisp.wifi --port COM13 --ssid Cafe --open
-python -m espdisp.wifi --port COM13                   # состояние: сеть, откуда взята, IP, RSSI
-python -m espdisp.wifi --port COM13 --forget          # стереть сеть из платы → снова include/secrets.h
+python -m espdisp.wifi --port COM12 --scan            # какие сети видит плата
+python -m espdisp.wifi --port COM12 --ssid MyNet      # пароль спросит скрыто (не попадёт в историю команд)
+python -m espdisp.wifi --port COM12 --ssid Cafe --open
+python -m espdisp.wifi --port COM12                   # состояние: сеть, откуда взята, IP, RSSI
+python -m espdisp.wifi --port COM12 --forget          # стереть сеть из платы → снова include/secrets.h
 ```
 
-Или на странице `python espdisp-web/start_web.py` → «Плата по USB» → блок «Wi-Fi платы» (с этой платой не проверено).
+Или на странице `python ../espdisp-web/start_web.py` → «Плата по USB» → блок «Wi-Fi платы» (с этой платой не проверено).
 
 ## Трансляция по Wi-Fi
 
 - Программа: `python -m espdisp --find` — платы в сети; `python -m espdisp --host auto` — подключиться к найденной;
   `--host espdisp.local` или `--host <IP>` — явно.
-- Страница: `python espdisp-web/start_web.py` → «Плата по Wi-Fi» (с этой платой не проверено).
+- Страница: `python ../espdisp-web/start_web.py` → «Плата по Wi-Fi» (с этой платой не проверено).
 - Поиск: широковещательный HELLO на UDP 5005 с каждого сетевого интерфейса, плата отвечает CAPS со своего адреса
   (плюс `espdisp.local` через mDNS). Плату не видно — проверьте, что она в той же сети и сеть не «гостевая» с изоляцией клиентов.
 
@@ -36,5 +36,5 @@ python -m espdisp.wifi --port COM13 --forget          # стереть сеть 
   связь потеряна. Плата повторяет попытку через 5 с после ошибки, попытке даётся 10 с.
   Встроенное автопереподключение Arduino выключено — оно сдаётся после долгой пропажи точки доступа.
 - Утилита и страница считают ошибку окончательной после двух неудачных попыток подряд (~8 с).
-- Логи `[wifi]` идут в UART1 TX на GPIO2 — нужен внешний USB-UART адаптер.
-- Особенности приёма на этой плате (потери пачек, темп `udp_pace`) — `docs/tft35_esp32.md`.
+- Логи `[wifi]` идут в UART0, GPIO21 (TX) — нужен внешний USB-UART адаптер 3.3 В; состояние сети без адаптера — `python -m espdisp.wifi --port COM12`.
+- Свободная куча с Wi-Fi под потоком (правило: ≥ ~60 КБ после буферов кадров) — `docs/c3_st7789.md`; темп фрагментов `udp_pace` = 0.

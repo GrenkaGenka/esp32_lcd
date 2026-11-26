@@ -1,23 +1,15 @@
 // ============================================================
-// espdisp — приёмник потока кадров с ПК (протокол ESPD v2) по последовательному каналу и Wi-Fi UDP
-// Пара на ПК: host/espdisp (python -m espdisp --port COMx | --host espdisp.local)
-// Платы (выбор при сборке):
-//   ESP32-C6 + ST7735 (по умолчанию): канал — USB Serial/JTAG, логи — UART0
-//   -DESPD_BOARD_ESP32_TFT35: ESP32-WROOM-32 + 3.5" 320×480 ILI9486 (docs/tft35_esp32.md):
-//     канал — UART0 через CP2102 (ESPD_UART_BAUD), логи — UART1 TX на PIN_LOG_TX
-//   -DESPD_BOARD_C6_TFT35: ESP32-C6 + тот же шилд на PARLIO (docs/c6_migration.md): канал — USB Serial/JTAG,
-//     логи — UART0; вывод — полосами на всю ширину (display/tft35_parlio.hpp), окно один раз на кадр
+// espdisp — приёмник потока кадров с ПК (протокол ESPD v2) по USB Serial/JTAG и Wi-Fi UDP
+// Плата: ESP32-C3 SuperMini + ST7789 240×240 по SPI (docs/c3_st7789.md). Пара на ПК: host/espdisp
+// (python -m espdisp --port COMx | --host espdisp.local). Логи — UART0, GPIO21 (внешний USB-UART адаптер).
 //
-// rx_task (prio 5):  serial -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
+// rx_task (prio 5):  USB -> COBS -> пакет -> CRC -> FRAME в очередь / ответы на HELLO, PING, CONFIG
 // onUdp (AsyncUDP):  датаграмма -> CRC -> сборка фрагментов FRAME в буфер -> очередь / ответы
-// render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + ping-pong DMA -> ACK тем же маршрутом
-//   Два ядра (ESP32): render_task на ядре 1 только декодирует в ping-pong половины буфера JPEGDEC;
-//   out_task (2, ядро 0) выводит их на шину и шлёт ACK. Шилд 3.5": вывод — свой DMA (display/tft35_dma.hpp,
-//   ~7 мс ЦП на кадр); у LovyanGFX ЦП ждал каждую 128-байтную порцию (~37 мс на кадр).
-//   Кадр из двух JPEG (ESPD_ENC_JPEG_SPLIT): верх декодирует render_task (ядро 1), низ — dec_task (1, ядро 0)
+// render_task (4):   самый свежий кадр -> RAW: DMA, JPEG: JPEGDEC + DMA по полосам -> ACK тем же маршрутом
 // wifi_task (2):     сеть из NVS (задаётся по USB: WIFI_SET) или include/secrets.h; поиск сетей; переподключение
-// Буферы: ESPD_NUM_BUFS приёмных по ESPD_BUF_PAYLOAD (serial держит 1, сборка UDP 1, render 1, свежий кадр
-// в очереди 1); CAPS.max_payload = размер буфера — больший кадр ПК сжимает сильнее. -DESPD_NO_WIFI — без Wi-Fi.
+// Ядро одно: вывод в SPI идёт по DMA параллельно с декодом.
+// Буферы: ESPD_NUM_BUFS приёмных по ESPD_BUF_PAYLOAD (USB держит 1, сборка UDP 1, render 1, свежий кадр в очереди 1);
+// CAPS.max_payload = размер буфера — больший кадр ПК сжимает сильнее.
 // ============================================================
 
 #include <Arduino.h>
@@ -31,7 +23,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
-#if !defined(ESPD_NO_WIFI)  // -DESPD_NO_WIFI — собрать без Wi-Fi
 #include <AsyncUDP.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -43,128 +34,46 @@
 #else
 #define HAVE_SECRETS 0
 #endif
-#define HAVE_WIFI 1
 #ifndef ESPD_WIFI_TX_POWER
 #define ESPD_WIFI_TX_POWER WIFI_POWER_11dBm
-#endif
-#else
-#define HAVE_WIFI 0
 #endif
 
 #include "proto.h"
 #include "proto/cobs.h"
 
-#if defined(ESPD_BOARD_ESP32_TFT35)
-#include "board_pins_esp32.h"
-#include "display/lgfx_tft35.hpp"
-#include "display/tft35_dma.hpp"
-#include "transport/uart_link.h"
-#define USE_TFT35_DMA 1
-namespace Link = UartLink;
-static LGFX_TFT35 tft(Tft35Panel::ILI9486);
-static const char *const PROFILE_NAME = "ili9486_320x480";
-static constexpr uint8_t PROFILE_ROTATION = 1;  // альбомная 480×320
-#define LOG Serial1  // UART0 занят каналом данных
-#define LINK_NAME "UART"
-// CP2102 на плате держит только скорости из своей таблицы: 1.5 Мбод — максимум (2 Мбод драйвер подменяет медленной)
-#ifndef ESPD_UART_BAUD
-#define ESPD_UART_BAUD 1500000
-#endif
-#elif defined(ESPD_BOARD_C6_TFT35)
-#include "display/lgfx_tft35_c6.hpp"
-#include "display/tft35_parlio.hpp"
+#include "display/lgfx_st7789.hpp"
 #include "transport/usb_jtag_link.h"
 namespace Link = UsbJtagLink;
-static LGFX_TFT35_C6 tft;
-static const char *const PROFILE_NAME = "ili9486_320x480";
-static constexpr uint8_t PROFILE_ROTATION = 3;  // альбомная 480×320, перевёрнута на 180° относительно WROOM
-#define LOG Serial0
-#define LINK_NAME "USB"
-#else
-#include "display/lgfx_st7735.hpp"
-#include "transport/usb_jtag_link.h"
-namespace Link = UsbJtagLink;
-static LGFX_ST7735 tft;
+static LGFX_ST7789 tft;
 static const char *const PROFILE_NAME = DISPLAY_PROFILE.name;
 static constexpr uint8_t PROFILE_ROTATION = DISPLAY_PROFILE.rotation;
-#define LOG Serial0
+#define LOG Serial0  // UART0: GPIO21 (TX) — внешний USB-UART адаптер, моста на SuperMini нет
 #define LINK_NAME "USB"
-#endif
 
-// 0.7: растяжение ×1.5 (ESPD_FRAME_SCALE_3_2, только ESP32-C6 + шилд 3.5"); 0.6: ESPD_ENC_JPEG_SPLIT — кадр из двух
-// JPEG; 0.5: FRAME.flags — растяжение ×2/×4
-#define FW_NAME "espdisp 0.7"
-// Растяжение ×1.5 умеет только вывод полосами tft35_parlio.hpp
-#if defined(ESPD_BOARD_C6_TFT35)
-static constexpr bool HAVE_SCALE_3_2 = true;
-#else
-static constexpr bool HAVE_SCALE_3_2 = false;
-#endif
+#define FW_NAME "espdisp 0.8"
 #define HOSTNAME "espdisp"
 
-// Число и размер приёмных буферов — под RAM чипа (флаги сборки в platformio.ini)
+// 1 — упорядоченный дизеринг при декоде JPEG в RGB565 (lib/JPEGDEC: setDither); 0 — отбрасывание младших битов
+#ifndef ESPD_DITHER
+#define ESPD_DITHER 1
+#endif
+// Число и размер приёмных буферов — под RAM чипа: с Wi-Fi после них должно оставаться ≥ ~60 КБ кучи
 #ifndef ESPD_NUM_BUFS
-#define ESPD_NUM_BUFS 4
+#define ESPD_NUM_BUFS 3
 #endif
 #ifndef ESPD_BUF_PAYLOAD
-#define ESPD_BUF_PAYLOAD (132 * 162 * 2)  // полный кадр GRAM ST7735 в RGB565
+#define ESPD_BUF_PAYLOAD 24576  // только JPEG: RAW565 240×240 (115 КБ) не помещается
 #endif
 #ifndef ESPD_UDP_PACE
 #define ESPD_UDP_PACE 0  // CAPS.udp_pace: темп фрагментов UDP для ПК, 0 — без пауз
 #endif
 static constexpr int NUM_BUFS = ESPD_NUM_BUFS;
-// Малый размер — с Wi-Fi: радио нужно ≥ ~60 КБ свободной кучи. -DESPD_BUF_PAYLOAD_USB=N — большой размер для работы
-// по USB, когда радио остановлено (кадр при q40 бывает больше 18 КБ — тогда ПК его не мог отправить вовсе):
-// плата переходит на него после HELLO по USB и возвращается к малому перед включением Wi-Fi (см. serviceBufResize)
-static constexpr uint32_t BUF_PAYLOAD_SMALL = ESPD_BUF_PAYLOAD;
-#if defined(ESPD_BUF_PAYLOAD_USB) && !defined(ESPD_NO_WIFI)
-#define HAVE_BUF_RESIZE 1
-static constexpr uint32_t BUF_PAYLOAD_USB = ESPD_BUF_PAYLOAD_USB;
-static_assert(ESPD_BUF_PAYLOAD_USB >= ESPD_BUF_PAYLOAD && ESPD_BUF_PAYLOAD_USB <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD_USB вне допустимого");
-#else
-#define HAVE_BUF_RESIZE 0
-#endif
-static volatile uint32_t s_bufPayload = BUF_PAYLOAD_SMALL;  // текущий размер payload буфера (меняет только rx_task)
-static inline uint32_t bufPayload() { return s_bufPayload; }
-static inline uint32_t bufPacket() { return sizeof(EspdHdr) + s_bufPayload + ESPD_CRC_SIZE; }
-#if HAVE_BUF_RESIZE
-// Режим «USB»: на первый HELLO по USB плата один раз перезагружается (метка в RTC переживает программный сброс) и
-// стартует с чистой кучей: без радио, с буферами кадров максимального размера (до BUF_PAYLOAD_USB, сколько влезет с
-// запасом кучи). Вырастить буферы на ходу после работы Wi-Fi не выходит — куча раздроблена (3 × 28 КБ уже не
-// помещались, 24 КБ — да). Wi-Fi по команде сжимает буферы на месте (serviceBufResize) и включает радио.
-enum : uint8_t { BUF_REQ_NONE = 0, BUF_REQ_SHRINK = 2 };
-static volatile uint8_t s_bufReq = BUF_REQ_NONE;  // просьба вернуть малые буферы: выполняет rx_task
-static volatile uint32_t s_bufReqMs;
-static SemaphoreHandle_t s_bufDone;               // rx_task закончил смену (успешно или нет)
-// DIAG.buf_flags: бит 0 — не хватило памяти, бит 1 — не дождались смены, бит 2 — буферы сжаты, бит 3 — режим USB
-static volatile uint8_t s_bufFlags = 0, s_bufLargestKb = 0;
-static bool s_usbMode = false;                    // загружены в режиме USB: большие буферы, радио не стартует
-static RTC_NOINIT_ATTR uint32_t s_rtcMode;
-static constexpr uint32_t RTC_MODE_USB = 0x55534221;
-// Куча, которую оставляем после больших буферов (стеки, очереди, UART; в режиме USB больше ничего не растёт)
-static constexpr uint32_t USB_HEAP_RESERVE = 32 * 1024;
-#endif
-// Минимум 3: serial держит 1 + окно ПК в 2 кадра (приём/сборка и показ)
+static constexpr uint32_t BUF_PAYLOAD = ESPD_BUF_PAYLOAD;
+static inline uint32_t bufPayload() { return BUF_PAYLOAD; }
+static inline uint32_t bufPacket() { return sizeof(EspdHdr) + BUF_PAYLOAD + ESPD_CRC_SIZE; }
+// Минимум 3: USB держит 1 + окно ПК в 2 кадра (приём/сборка и показ)
 static_assert(NUM_BUFS >= 3, "ESPD_NUM_BUFS: нужно не меньше 3 буферов");
-static_assert(BUF_PAYLOAD_SMALL >= ESPD_UDP_FRAG && BUF_PAYLOAD_SMALL <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
-
-// Конвейер «декод на ядре 1 -> вывод на ядре 0» (только на двухъядерных чипах: на C6/C3 вывод по SPI
-// и так идёт DMA параллельно с декодом). Полосы — две половины буфера JPEGDEC (JPEG_USES_DMA, до 1024 пикселей),
-// без копирования: свои буферы полос (16 КБ) отнимали у Wi-Fi память — плата падала при подключении к AP
-#if portNUM_PROCESSORS > 1
-#define OUT_PIPELINE 1
-#else
-#define OUT_PIPELINE 0
-#endif
-// Два декодера (кадр ESPD_ENC_JPEG_SPLIT) — только с конвейером вывода: оба кладут полосы в одну очередь out_task
-#define DUAL_DECODE OUT_PIPELINE
-
-// Замер этапов (при OUT_PIPELINE; на ESPD_BOARD_C6_TFT35 — 1 и 2), время в ACK: 0 — медленный этап (как обычно); 1 — чистый декод, полосы
-// не выводятся (экран не меняется); 2 — чистое время вывода полос (CPU out_task, без ожиданий);
-// 3 / 4 — кадр из двух JPEG: декод верха (ядро 1) / низа (ядро 0), с выводом
-#ifndef ESPD_BENCH
-#define ESPD_BENCH 0
-#endif
+static_assert(BUF_PAYLOAD >= ESPD_UDP_FRAG && BUF_PAYLOAD <= ESPD_MAX_PAYLOAD, "ESPD_BUF_PAYLOAD вне допустимого");
 
 static uint8_t *s_bufs[NUM_BUFS];
 
@@ -179,8 +88,7 @@ static void freeBufs() {
 static bool allocBufs(uint32_t payload) {
   const size_t pkt = sizeof(EspdHdr) + payload + ESPD_CRC_SIZE;
   for (int i = 0; i < NUM_BUFS; i++) {
-    // Не DMA: кадр читает процессор (JPEGDEC), в DMA идут только собственные буферы вывода. Память без DMA-признака
-    // даёт ещё блоки (самый большой DMA-блок бывает вдвое меньше), нужные для больших буферов
+    // Не DMA: кадр читает процессор (JPEGDEC)
     s_bufs[i] = (uint8_t *)heap_caps_aligned_alloc(4, pkt, MALLOC_CAP_8BIT);
     if (!s_bufs[i]) {
       freeBufs();
@@ -214,7 +122,6 @@ static const Route USB_ROUTE = {ROUTE_USB, 0, 0};
 static Route s_bufRoute[NUM_BUFS];   // откуда пришёл кадр в буфере — туда и ACK
 static Route s_configRoute = USB_ROUTE;  // кому слать CAPS после смены поворота
 
-#if HAVE_WIFI
 static AsyncUDP s_udp;
 static Route s_udpPeer = {ROUTE_UDP, 0, 0};
 static std::atomic<uint32_t> s_udpPeerSeenMs{0};
@@ -236,7 +143,6 @@ struct WifiCmd {
   EspdWifiSet set;
 };
 static QueueHandle_t s_wifiQ;
-#endif
 
 // ---------- Отправка пакетов ПК ----------
 
@@ -262,12 +168,9 @@ static void sendPacket(const Route &r, uint8_t type, uint16_t frameId, const voi
     size_t m = cobsEncode(raw, n, enc);
     enc[m++] = 0;
     Link::write(enc, m);
-  }
-#if HAVE_WIFI
-  else if (r.ip) {
+  } else if (r.ip) {
     s_udp.writeTo(raw, n, IPAddress(r.ip), r.port);
   }
-#endif
 }
 
 static void sendCaps(const Route &r) {
@@ -277,8 +180,7 @@ static void sendCaps(const Route &r) {
   c.rotation = tft.getRotation();
   // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
   bool rawOk = bufPayload() >= (uint32_t)s_W * s_H * 2;
-  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0) |
-               (HAVE_SCALE_3_2 ? ESPD_CAPS_SCALE_3_2 : 0);
+  c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG);
   c.rx_buffers = NUM_BUFS;
   c.udp_pace = ESPD_UDP_PACE;
   c.max_payload = bufPayload();  // больше буфер не примет: ПК снижает качество JPEG
@@ -353,23 +255,11 @@ static void pushFrame(int idx, const Route &r) {
 static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *payload) {
   switch (h->type) {
     case ESPD_HELLO:
-#if HAVE_WIFI
       // ПК за кабелем: Wi-Fi не нужен и мешает потоку (поиск точки, прерывания, куча) — wifi_task выключит радио
       if (r.kind == ROUTE_USB) {
         s_usbSeen = true;
         s_wifiForced = false;
-#if HAVE_BUF_RESIZE && !defined(ESPD_WIFI_ALWAYS_ON)
-        if (!s_usbMode) {
-          // Не в режиме USB: перезагрузка с чистой кучей и большими буферами. Ответ CAPS — уже новой загрузкой
-          // (ПК повторяет HELLO каждые 0.5 с, ждёт 5 с)
-          LOG.println("[boot] HELLO по USB: перезагрузка в режим USB");
-          s_rtcMode = RTC_MODE_USB;
-          vTaskDelay(pdMS_TO_TICKS(100));
-          esp_restart();
-        }
-#endif
       }
-#endif
       sendCaps(r);
       break;
     case ESPD_PING:
@@ -381,7 +271,6 @@ static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *paylo
         s_pendingRotation = payload[0] & 3;
       }
       break;
-#if HAVE_WIFI
     case ESPD_WIFI_SET:
     case ESPD_WIFI_GET:
     case ESPD_WIFI_SCAN: {
@@ -401,7 +290,6 @@ static void handleControl(const Route &r, const EspdHdr *h, const uint8_t *paylo
       xQueueSend(s_wifiQ, &c, 0);
       break;
     }
-#endif
     default:
       s_cnt.framingErr++;
       break;
@@ -412,35 +300,19 @@ static uint32_t s_rxProcPeakUs;  // за период DIAG: самая долг�
 
 static void sendDiag() {
   EspdDiag d = {};
-#if defined(ESPD_BOARD_ESP32_TFT35)
-  const UartLink::RxStats u = UartLink::takeStats(true);
-#else
-  const struct { uint32_t fifoOvf, ringFull, lineErr, ringPeak; } u = {};
-#endif
   d.frames_rx = s_cnt.rxFrames;
   d.decode_errors = s_cnt.decErr;
-  d.uart_fifo_ovf = u.fifoOvf;
-  d.uart_ring_full = u.ringFull;
-  d.uart_line_err = u.lineErr;
   d.nack_sent = s_cnt.nackSent;
-  d.ring_peak = u.ringPeak;
   d.rx_proc_peak_us = s_rxProcPeakUs;
   d.min_free_heap = ESP.getMinFreeHeap();
   d.largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-#if HAVE_WIFI
   d.wifi_state = s_wifiState;
-#endif
   d.buf_kb = (uint8_t)(bufPayload() / 1024);
-#if HAVE_BUF_RESIZE
-  d.buf_flags = s_bufFlags;
-  d.buf_largest_kb = s_bufLargestKb;
-#endif
   s_rxProcPeakUs = 0;
   sendPacket(USB_ROUTE, ESPD_DIAG, 0, &d, sizeof(d));
-  LOG.printf("[diag] rx=%u dec_err=%u nack=%u fifo_ovf=%u ring_full=%u line_err=%u ring_peak=%u proc_peak=%uus min_heap=%u largest=%u\n",
-             (unsigned)d.frames_rx, (unsigned)d.decode_errors, (unsigned)d.nack_sent, (unsigned)d.uart_fifo_ovf,
-             (unsigned)d.uart_ring_full, (unsigned)d.uart_line_err, (unsigned)d.ring_peak, (unsigned)d.rx_proc_peak_us,
-             (unsigned)d.min_free_heap, (unsigned)d.largest_block);
+  LOG.printf("[diag] rx=%u dec_err=%u nack=%u proc_peak=%uus min_heap=%u largest=%u\n", (unsigned)d.frames_rx,
+             (unsigned)d.decode_errors, (unsigned)d.nack_sent, (unsigned)d.rx_proc_peak_us, (unsigned)d.min_free_heap,
+             (unsigned)d.largest_block);
 }
 
 static void sendStats(uint32_t now, uint32_t dtMs) {
@@ -458,27 +330,16 @@ static void sendStats(uint32_t now, uint32_t dtMs) {
   s_cnt.shownLastSec = shown;
   sendPacket(USB_ROUTE, ESPD_STATS, 0, &st, sizeof(st));
   sendDiag();
-#if HAVE_WIFI
   if (s_udpPeer.ip && now - s_udpPeerSeenMs < 5000) sendPacket(s_udpPeer, ESPD_STATS, 0, &st, sizeof(st));
   LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u udp_lost=%u rx=%uKB heap=%u rssi=%d\n",
                  st.fps_x100 / 100.0f, (unsigned)st.frames_shown, (unsigned)st.frames_dropped,
                  (unsigned)st.crc_errors, (unsigned)st.framing_errors, (unsigned)s_cnt.udpLost,
                  (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap, s_wifiState == ESPD_WIFI_CONNECTED ? (int)WiFi.RSSI() : 0);
-#else
-  LOG.printf("[stats] fps=%.1f shown=%u drop=%u crc=%u frm=%u rx=%uKB heap=%u\n", st.fps_x100 / 100.0f,
-                 (unsigned)st.frames_shown, (unsigned)st.frames_dropped, (unsigned)st.crc_errors,
-                 (unsigned)st.framing_errors, (unsigned)(st.rx_bytes / 1024), (unsigned)st.free_heap);
-#endif
 }
 
 // ---------- Приём по последовательному каналу ----------
 
-#if HAVE_WIFI
 static void expireAssembly();
-#endif
-#if HAVE_BUF_RESIZE
-static void serviceBufResize(CobsDecoder &dec, int &cur);
-#endif
 
 static void rxTask(void *) {
   static uint8_t chunk[2048];
@@ -521,17 +382,12 @@ static void rxTask(void *) {
         handleControl(USB_ROUTE, h, p + sizeof(EspdHdr));
       }
     }
-#if HAVE_BUF_RESIZE
-    serviceBufResize(dec, cur);
-#endif
     if (n) {
       const uint32_t procUs = (uint32_t)(esp_timer_get_time() - procT0);
       if (procUs > s_rxProcPeakUs) s_rxProcPeakUs = procUs;
     }
 
-#if HAVE_WIFI
     expireAssembly();
-#endif
     uint32_t now = millis();
     if (now - lastStats >= 1000) {
       sendStats(now, now - lastStats);
@@ -542,7 +398,6 @@ static void rxTask(void *) {
 
 // ---------- Приём по Wi-Fi UDP ----------
 
-#if HAVE_WIFI
 // Сборка фрагментированного кадра. Меняют колбэк AsyncUDP и rx_task (тайм-аут) — под мьютексом.
 // Тайм-аут обязателен: если последний кадр сессии потерял фрагмент, сборка держала буфер вечно —
 // оставшихся двух не хватало, и следующий поток (в т. ч. по serial) терял каждый второй кадр.
@@ -573,43 +428,6 @@ static void expireAssembly() {
   if (s_asm.idx >= 0 && millis() - s_asm.lastMs > ASM_TIMEOUT_MS) dropAssembly();
   xSemaphoreGive(s_asmMutex);
 }
-
-#if HAVE_BUF_RESIZE
-// Вернуть малые буферы кадров (Wi-Fi нужны ≥ ~60 КБ кучи). rx_task, между пакетами: все буферы, кроме приёмного,
-// свободны (render закончил, очередь пуста), сборки UDP нет. Не вышло за 3 с — отказ, радио не включается.
-static void serviceBufResize(CobsDecoder &dec, int &cur) {
-  if (s_bufReq != BUF_REQ_SHRINK || !dec.idle()) return;
-  const bool ready = uxQueueMessagesWaiting(s_freeQ) == NUM_BUFS - 1 && s_asm.idx < 0;
-  const bool giveUp = millis() - s_bufReqMs > 3000;
-  if (bufPayload() == BUF_PAYLOAD_SMALL) {
-    // уже малые
-  } else if (!ready && !giveUp) {
-    return;  // ещё не время: повторим на следующем проходе rx_task
-  } else if (ready) {
-    uint8_t i;
-    while (xQueueReceive(s_freeQ, &i, 0) == pdTRUE) {
-    }
-    freeBufs();
-    if (!allocBufs(BUF_PAYLOAD_SMALL)) {
-      LOG.println("[err] буферы кадров не пересозданы, перезагрузка");
-      ESP.restart();
-    }
-    s_bufPayload = BUF_PAYLOAD_SMALL;
-    s_usbMode = false;
-    s_bufFlags = (s_bufFlags & ~8) | 4;
-    for (uint8_t k = 1; k < NUM_BUFS; k++) xQueueSend(s_freeQ, &k, 0);
-    cur = 0;
-    dec.setBuffer(s_bufs[cur], bufPacket());
-    LOG.printf("[buf] буферы сжаты до %u Б payload, heap=%u largest=%u\n", (unsigned)BUF_PAYLOAD_SMALL,
-               (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-  } else {
-    LOG.println("[buf] сжать буферы не удалось: заняты");
-    s_bufFlags |= 2;
-  }
-  s_bufReq = BUF_REQ_NONE;
-  xSemaphoreGive(s_bufDone);
-}
-#endif
 
 static void onFragment(const EspdHdr *h, const uint8_t *payload, const Route &r) {
   // Новый кадр — незавершённый предыдущий потерян
@@ -788,8 +606,7 @@ static void connectNow() {
   s_wifiState = ESPD_WIFI_CONNECTING;
   s_wifiReason = 0;
   WiFi.begin(s_ssid, s_pass[0] ? s_pass : nullptr);
-  // Пики тока передатчика на полной мощности (19.5 дБм) просаживают питание платы: встроенный
-  // USB-хаб CH334 переподключается каждые 10–20 с (фаза 6). Сигнал −44 дБм — запас большой.
+  // Мощность по умолчанию 11 дБм: пики тока на полной (19.5 дБм) просаживают питание платы
   WiFi.setTxPower(ESPD_WIFI_TX_POWER);
   LOG.printf("[wifi] подключение к '%s' (%s)\n", s_ssid, s_wifiSource == ESPD_WIFI_SRC_NVS ? "NVS" : "secrets.h");
   s_netChanged = true;
@@ -840,26 +657,7 @@ static void doScan() {
 #endif
 static bool s_udpUp = false;
 
-#if HAVE_BUF_RESIZE
-// Wi-Fi нужны ≥ ~60 КБ кучи — вернуть малые буферы кадров (rx_task сделает между пакетами)
-static bool shrinkBuffersForWifi() {
-  if (bufPayload() == BUF_PAYLOAD_SMALL) return true;
-  xSemaphoreTake(s_bufDone, 0);
-  s_bufReqMs = millis();
-  s_bufReq = BUF_REQ_SHRINK;
-  xSemaphoreTake(s_bufDone, pdMS_TO_TICKS(4000));
-  return bufPayload() == BUF_PAYLOAD_SMALL;
-}
-#endif
-
 static void radioStart(Preferences &prefs) {
-#if HAVE_BUF_RESIZE
-  if (!shrinkBuffersForWifi()) {
-    LOG.println("[wifi] малые буферы не вернулись — радио не включено");
-    s_wifiForced = false;
-    return;
-  }
-#endif
   LOG.printf("[wifi] радио включается, heap=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   WiFi.mode(WIFI_STA);
@@ -938,11 +736,7 @@ static void wifiTask(void *) {
       }
     }
 
-#ifdef ESPD_WIFI_ALWAYS_ON  // для замеров: радио работает всегда, как до режима «Wi-Fi по HELLO»
-    const bool want = true;
-#else
     const bool want = s_wifiForced || (!s_usbSeen && millis() >= ESPD_WIFI_BOOT_WAIT_MS);
-#endif
     if (want && !s_radioOn) radioStart(prefs);
     else if (!want && s_radioOn) radioStop();
 
@@ -955,16 +749,13 @@ static void wifiTask(void *) {
     }
   }
 }
-#endif
 
 // ---------- Вывод ----------
 
 static uint8_t frameScale(const EspdHdr *h) { return h->flags & ESPD_FRAME_SCALE_MASK; }
 
-// Пикселей экрана из n пикселей кадра: ×2^s; s = ESPD_FRAME_SCALE_3_2 — ×1.5 (как Tft35Parlio::outLen)
-static uint32_t scaledLen(uint32_t n, uint8_t s) {
-  return s == ESPD_FRAME_SCALE_3_2 ? 3 * (n >> 1) + 2 * (n & 1) : n << s;
-}
+// Пикселей экрана из n пикселей кадра: ×2^s
+static uint32_t scaledLen(uint32_t n, uint8_t s) { return n << s; }
 
 // Кадр (с учётом растяжения) помещается в экран
 static bool fitsScreen(const EspdHdr *h) {
@@ -975,7 +766,7 @@ static bool fitsScreen(const EspdHdr *h) {
 // Вывести w×h пикселей (RGB565 big-endian, шаг строки stride), растянув в 2^s раз повтором пикселей:
 // строка расширяется в s_line и пишется 2^s раз. Вызывать между startWrite/endWrite; синхронно.
 // stride > w — правая полоса JPEGDEC, когда ширина кадра не кратна MCU (120 px при MCU 16)
-static constexpr int SCALE_LINE_PX = 480;  // ширина строки экрана, px (480×320 и меньше)
+static constexpr int SCALE_LINE_PX = 240;  // ширина экрана, px
 static uint16_t s_line[SCALE_LINE_PX];
 static void pushScaled(int x, int y, int w, int h, int stride, const uint16_t *px, uint8_t s) {
   if (!s && stride == w) {
@@ -994,122 +785,14 @@ static void pushScaled(int x, int y, int w, int h, int stride, const uint16_t *p
   }
 }
 
-#ifndef USE_TFT35_DMA
-#define USE_TFT35_DMA 0
-#endif
-
-// Декодер JPEG: свой экземпляр JPEGDEC (~17 КБ) и место картинки на экране. Второй — для нижнего JPEG
-// кадра ESPD_ENC_JPEG_SPLIT (dec_task на ядре 0)
+// Декодер JPEG: экземпляр JPEGDEC (~17 КБ) и место картинки на экране
 struct Dec {
   JPEGDEC jpeg;
   int x, y;
   uint8_t scale;  // FRAME.flags: растяжение в 2^scale раз
-#if OUT_PIPELINE
-  // Половины буфера JPEGDEC: жетонов + невыведенных полос = 1. Колбэк ставит полосу k и берёт жетон — ждёт
-  // вывода полосы k-1, в чью половину декодер запишет k+1. Счётный (до 2): обе полосы могут успеть выйти до take
-  SemaphoreHandle_t halfFree;
-#endif
 };
-static Dec s_dec[DUAL_DECODE ? 2 : 1];
+static Dec s_dec;
 
-#if OUT_PIPELINE
-enum OutKind : uint8_t { OUT_PIXELS, OUT_FRAME_END, OUT_FENCE };
-struct OutItem {
-  OutKind kind;
-  uint8_t status;         // OUT_FRAME_END: статус ACK
-  uint16_t fid;           // OUT_FRAME_END
-  uint8_t scale;          // OUT_PIXELS: растяжение в 2^scale раз
-  int16_t x, y, w, h;     // OUT_PIXELS: x, y — на экране; w×h — пикселей в pixels
-  int16_t stride;         // OUT_PIXELS: шаг строки в pixels
-  const uint16_t *pixels; // OUT_PIXELS: половина буфера JPEGDEC
-  SemaphoreHandle_t halfFree;  // OUT_PIXELS: жетон половины — вернуть после вывода
-  uint32_t decodeUs;      // OUT_FRAME_END: декод, вместе с ожиданием вывода
-  Route route;            // OUT_FRAME_END
-};
-static QueueHandle_t s_outQ;         // полосы и концы кадров — в порядке декода
-static SemaphoreHandle_t s_outIdle;  // out_task дошёл до OUT_FENCE
-
-static void outTask(void *) {
-#if USE_TFT35_DMA
-  Tft35Dma::begin();  // прерывание конца передачи — на этом ядре
-#endif
-  bool writing = false;
-  uint32_t busyUs = 0;  // вывод текущего кадра
-  for (;;) {
-    OutItem it;
-    xQueueReceive(s_outQ, &it, portMAX_DELAY);
-    int64_t t0 = esp_timer_get_time();
-    if (it.kind == OUT_PIXELS) {
-      if (!writing) {
-        tft.startWrite();
-        writing = true;
-      }
-#if USE_TFT35_DMA
-      // Полоса разложена в буфер DMA — половина свободна сразу, передача идёт дальше сама
-      Tft35Dma::writeRect(it.x, it.y, it.w, it.h, it.stride, it.pixels, it.scale, tft.busClock());
-#else
-      // Синхронно (Bus_Parallel8 копирует данные в свой кэш) — половина свободна сразу
-      pushScaled(it.x, it.y, it.w, it.h, it.stride, it.pixels, it.scale);
-#endif
-      xSemaphoreGive(it.halfFree);
-      busyUs += (uint32_t)(esp_timer_get_time() - t0);
-      continue;
-    }
-    if (writing) {
-#if USE_TFT35_DMA
-      Tft35Dma::finish(tft);
-#endif
-      tft.endWrite();
-      writing = false;
-    }
-    if (it.kind == OUT_FENCE) {
-      xSemaphoreGive(s_outIdle);
-      continue;
-    }
-    busyUs += (uint32_t)(esp_timer_get_time() - t0);
-    if (it.status == ESPD_ACK_OK) s_cnt.shown++;
-    else s_cnt.decErr++;
-    // В ACK — время медленного этапа конвейера: по нему ПК оценивает загрузку платы
-    sendAck(it.route, it.fid, it.status,
-            ESPD_BENCH == 2 ? busyUs : ESPD_BENCH >= 3 ? it.decodeUs : max(it.decodeUs, busyUs));
-    busyUs = 0;
-    // Без паузы IDLE ядра 0 может не получить CPU (его проверяет task WDT)
-    vTaskDelay(1);
-  }
-}
-
-// Дождаться, пока out_task выведет всё поставленное и отпустит шину, — перед рисованием из render_task
-static void outFence() {
-  OutItem it = {};
-  it.kind = OUT_FENCE;
-  xQueueSend(s_outQ, &it, portMAX_DELAY);
-  xSemaphoreTake(s_outIdle, portMAX_DELAY);
-}
-
-static int jpegDraw(JPEGDRAW *d) {
-  if (ESPD_BENCH == 1) return 1;
-  const Dec *dec = (const Dec *)d->pUser;
-  OutItem it = {};
-  it.kind = OUT_PIXELS;
-  it.scale = dec->scale;
-  it.x = dec->x + (d->x << dec->scale);
-  it.y = dec->y + (d->y << dec->scale);
-  it.w = d->iWidthUsed;
-  it.h = d->iHeight;
-  it.stride = d->iWidth;
-  it.pixels = d->pPixels;
-  it.halfFree = dec->halfFree;
-  xQueueSend(s_outQ, &it, portMAX_DELAY);
-  xSemaphoreTake(dec->halfFree, portMAX_DELAY);
-  return 1;
-}
-#elif defined(ESPD_BOARD_C6_TFT35)
-// Кусок полосы MCU — в полосу экрана (копия: половина буфера JPEGDEC свободна сразу); полоса уходит по DMA сама
-static int jpegDraw(JPEGDRAW *d) {
-  if (ESPD_BENCH == 1) return 1;
-  return Tft35Parlio::put(d->x, d->y, d->iWidthUsed, d->iHeight, d->iWidth, d->pPixels) ? 1 : 0;
-}
-#else
 static int jpegDraw(JPEGDRAW *d) {
   const Dec *dec = (const Dec *)d->pUser;
   const uint8_t s = dec->scale;
@@ -1120,7 +803,6 @@ static int jpegDraw(JPEGDRAW *d) {
   tft.pushImageDMA(dec->x + d->x, dec->y + d->y, d->iWidthUsed, d->iHeight, (const lgfx::swap565_t *)d->pPixels);
   return 1;
 }
-#endif
 
 // Открыть JPEG шириной w; высоту — getHeight()
 static bool openJpeg(Dec &d, const uint8_t *p, uint32_t len, int w) {
@@ -1134,82 +816,24 @@ static bool openJpeg(Dec &d, const uint8_t *p, uint32_t len, int w) {
   return true;
 }
 
-#if defined(ESPD_BOARD_C6_TFT35)
-static uint32_t s_outCpuUs;  // ESPD_BENCH 2: CPU вывода полос последнего кадра (без ожиданий шины)
-#endif
-
 static bool decodeOpened(Dec &d, int x, int y, uint8_t s) {
+  d.jpeg.setDither(ESPD_DITHER, x, y);  // после openRAM (он обнуляет состояние); фаза узора — как у rgb565() страницы
   d.x = x;
   d.y = y;
   d.scale = s;
-#if OUT_PIPELINE
-  // decode() каждый раз начинает с первой половины — дождаться вывода последней полосы прошлого кадра
-  xSemaphoreTake(d.halfFree, portMAX_DELAY);
-  xSemaphoreGive(d.halfFree);
-  int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
-#elif defined(ESPD_BOARD_C6_TFT35)
-  tft.startWrite();
-  Tft35Parlio::resetStats();
-  int ok = Tft35Parlio::beginFrame(tft, x, y, d.jpeg.getWidth(), d.jpeg.getHeight(), s) &&
-           d.jpeg.decode(0, 0, JPEG_USES_DMA) == 1;
-  Tft35Parlio::finish();
-  tft.endWrite();
-  s_outCpuUs = Tft35Parlio::stats().cpuUs;
-#else
   tft.startWrite();
   int ok = d.jpeg.decode(0, 0, JPEG_USES_DMA);
   tft.endWrite();
-#endif
   d.jpeg.close();
   return ok == 1;
 }
 
-#if DUAL_DECODE
-// Нижний JPEG кадра ESPD_ENC_JPEG_SPLIT: render_task (ядро 1) -> dec_task (ядро 0) -> результат обратно
-struct DecJob {
-  const uint8_t *p;
-  uint32_t len;
-  int x, y, w, h;
-  uint8_t s;
-};
-static QueueHandle_t s_decJobQ, s_decDoneQ;
-static uint32_t s_benchUs;  // ESPD_BENCH 3/4: время декода верха / низа последнего кадра
-struct DecDone {
-  bool ok;
-  uint32_t us;
-};
-
-static void decTask(void *) {
-  for (;;) {
-    DecJob j;
-    xQueueReceive(s_decJobQ, &j, portMAX_DELAY);
-    Dec &d = s_dec[1];
-    bool ok = openJpeg(d, j.p, j.len, j.w);
-    if (ok && d.jpeg.getHeight() != j.h) {
-      d.jpeg.close();
-      ok = false;
-    }
-    const int64_t t0 = esp_timer_get_time();
-    if (ok) ok = decodeOpened(d, j.x, j.y, j.s);
-    DecDone r = {ok, (uint32_t)(esp_timer_get_time() - t0)};
-    xQueueSend(s_decDoneQ, &r, portMAX_DELAY);
-    // Ниже приоритетом out_task и приёма, но при полной загрузке ядра 0 IDLE может не получить CPU (task WDT)
-    vTaskDelay(1);
-  }
-}
-#endif
-
 static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
   const uint8_t s = frameScale(h);
-  if (!h->w || !h->h || (s > ESPD_FRAME_SCALE_MAX && !(HAVE_SCALE_3_2 && s == ESPD_FRAME_SCALE_3_2)) ||
-      !fitsScreen(h) || scaledLen(h->w, s) > SCALE_LINE_PX)
+  if (!h->w || !h->h || s > ESPD_FRAME_SCALE_MAX || !fitsScreen(h) || scaledLen(h->w, s) > SCALE_LINE_PX)
     return false;
   if (h->enc == ESPD_ENC_RAW565) {
-    // ×1.5 — только JPEG (растяжение в полосах tft35_parlio)
-    if (h->len != (uint32_t)h->w * h->h * 2 || s == ESPD_FRAME_SCALE_3_2) return false;
-#if OUT_PIPELINE
-    outFence();
-#endif
+    if (h->len != (uint32_t)h->w * h->h * 2) return false;
     tft.startWrite();
     if (s) {
       pushScaled(h->x, h->y, h->w, h->h, h->w, (const uint16_t *)payload, s);
@@ -1220,7 +844,7 @@ static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
     tft.endWrite();
     return true;
   }
-  Dec &a = s_dec[0];
+  Dec &a = s_dec;
   if (h->enc == ESPD_ENC_JPEG) {
     if (!openJpeg(a, payload, h->len, h->w)) return false;
     if (a.jpeg.getHeight() != h->h) {
@@ -1229,36 +853,11 @@ static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
     }
     return decodeOpened(a, h->x, h->y, s);
   }
-#if DUAL_DECODE
-  if (h->enc == ESPD_ENC_JPEG_SPLIT) {
-    // [u32 LE: длина верхнего JPEG][верхний JPEG][нижний JPEG]: оба шириной w, высоты в сумме h
-    uint32_t lenA;
-    if (h->len < 4) return false;
-    memcpy(&lenA, payload, 4);
-    if (lenA + 4 >= h->len) return false;
-    if (!openJpeg(a, payload + 4, lenA, h->w)) return false;
-    const int ha = a.jpeg.getHeight();
-    if (ha >= h->h) {
-      a.jpeg.close();
-      return false;
-    }
-    DecJob j = {payload + 4 + lenA, h->len - 4 - lenA, h->x, h->y + (ha << s), h->w, h->h - ha, s};
-    xQueueSend(s_decJobQ, &j, portMAX_DELAY);
-    const int64_t t0 = esp_timer_get_time();
-    bool okA = decodeOpened(a, h->x, h->y, s);
-    const uint32_t usA = (uint32_t)(esp_timer_get_time() - t0);
-    DecDone b = {};
-    xQueueReceive(s_decDoneQ, &b, portMAX_DELAY);  // буфер кадра освобождается после обоих
-    s_benchUs = ESPD_BENCH == 3 ? usA : b.us;
-    return okA && b.ok;
-  }
-#endif
   return false;
 }
 
 static void drawSplash() {
-  // Масштаб шрифта под экран: 1 на 160×128, 2 на 480×320 (строки — в единицах 12 px × масштаб)
-  const int ts = min(s_W, s_H) >= 240 ? 2 : 1;
+  const int ts = 2;  // масштаб шрифта (строки — в единицах 12 px × ts)
   auto line = [ts](int y12) { tft.setCursor(4 * ts, y12 * ts); };
   tft.fillScreen((uint16_t)0x0000);
   tft.setTextColor((uint16_t)0x07FF);
@@ -1273,7 +872,6 @@ static void drawSplash() {
   tft.setTextColor((uint16_t)0xFFE0);
   line(46);
   tft.print(LINK_NAME ": COM / waiting");
-#if HAVE_WIFI
   line(58);
   switch (s_wifiState) {
     case ESPD_WIFI_CONNECTED: tft.printf("WiFi: %s", WiFi.localIP().toString().c_str()); break;
@@ -1285,7 +883,6 @@ static void drawSplash() {
   }
   line(70);
   tft.print(HOSTNAME ".local:5005");
-#endif
 }
 
 static void applyRotation(int rot) {
@@ -1296,15 +893,12 @@ static void applyRotation(int rot) {
   sendCaps(s_configRoute);
 }
 
-// Поворот из CONFIG — и в паузе, и перед каждым кадром: при упоре в декод (ESP32 + 480x320) очередь
-// кадров не пустеет, и поворот, применяемый только в паузе, не срабатывал до остановки потока
+// Поворот из CONFIG — и в паузе, и перед каждым кадром: при упоре в декод очередь кадров не пустеет,
+// и поворот, применяемый только в паузе, не срабатывал бы до остановки потока
 static bool applyPendingRotation() {
   int rot = s_pendingRotation;
   if (rot < 0) return false;
   s_pendingRotation = -1;
-#if OUT_PIPELINE
-  outFence();
-#endif
   applyRotation(rot);
   return true;
 }
@@ -1315,16 +909,11 @@ static void renderTask(void *) {
     uint8_t idx;
     if (xQueueReceive(s_readyQ, &idx, pdMS_TO_TICKS(100)) != pdTRUE) {
       applyPendingRotation();
-#if HAVE_WIFI
       // Нет потока 2 с — показать заставку с актуальным адресом
       if (s_netChanged && millis() - lastFrameMs > 2000) {
         s_netChanged = false;
-#if OUT_PIPELINE
-        outFence();
-#endif
         drawSplash();
       }
-#endif
       continue;
     }
     // Свежесть важнее полноты: показать последний, старые вернуть
@@ -1349,34 +938,12 @@ static void renderTask(void *) {
     bool ok = renderFrame(h, s_bufs[idx] + sizeof(EspdHdr));
     uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
     uint16_t fid = h->frame_id;
-    [[maybe_unused]] const uint8_t enc = h->enc;
     Route r = s_bufRoute[idx];
     releaseBuffer(idx);
     lastFrameMs = millis();
-#if OUT_PIPELINE
-    // ACK — после вывода последней полосы: его шлёт out_task
-    OutItem it = {};
-    it.kind = OUT_FRAME_END;
-    it.status = ok ? ESPD_ACK_OK : ESPD_ACK_DECODE_ERROR;
-    it.fid = fid;
-    it.decodeUs = us;
-#if DUAL_DECODE
-    if (ESPD_BENCH >= 3 && enc == ESPD_ENC_JPEG_SPLIT) it.decodeUs = s_benchUs;
-#endif
-    it.route = r;
-    xQueueSend(s_outQ, &it, portMAX_DELAY);
-#else
     if (ok) s_cnt.shown++;
     else s_cnt.decErr++;
-#if defined(ESPD_BOARD_C6_TFT35)
-    if (ESPD_BENCH == 2 && enc != ESPD_ENC_RAW565) us = s_outCpuUs;
-#endif
     sendAck(r, fid, ok ? ESPD_ACK_OK : ESPD_ACK_DECODE_ERROR, us);
-#if defined(ESPD_BOARD_C6_TFT35)
-    // Ядро одно, а декод идёт подряд кадр за кадром: без паузы IDLE не получит CPU (его проверяет task WDT)
-    vTaskDelay(1);
-#endif
-#endif
   }
 }
 
@@ -1389,8 +956,7 @@ static int uartVprintf(const char *fmt, va_list ap) {
   return n;
 }
 
-// Ошибка старта: в лог, на экран и — пока канал не запущен — в UART0 (на ESP32 + CP2102 логи на GPIO2
-// без адаптера не видны, а UART0 до Link::begin ещё консоль загрузчика, 115200)
+// Ошибка старта: в лог и на экран
 static void fatal(const char *fmt, ...) {
   char b[160];
   va_list ap;
@@ -1398,109 +964,43 @@ static void fatal(const char *fmt, ...) {
   vsnprintf(b, sizeof(b), fmt, ap);
   va_end(ap);
   LOG.printf("[err] %s\n", b);
-#if defined(ESPD_BOARD_ESP32_TFT35)
-  esp_rom_printf("[espdisp] %s\n", b);
-#endif
   tft.setTextColor((uint16_t)0xF800, (uint16_t)0x0000);
   tft.setCursor(4, s_H - 40);
   tft.print(b);
 }
 
 void setup() {
-#if defined(ESPD_BOARD_ESP32_TFT35)
-  // Только TX: при rx=-1 и заданном tx ядро не подставляет RX1 по умолчанию (он занят шиной LCD)
-  LOG.begin(115200, SERIAL_8N1, PIN_LOG_RX, PIN_LOG_TX);
-#else
   LOG.begin(115200);
-#endif
   esp_log_set_vprintf(uartVprintf);  // ESP-IDF лог — только в UART логов, не в канал данных
 
   tft.init();
-#if defined(ESPD_BOARD_C6_TFT35)
-  if (!Tft35Parlio::begin(tft)) LOG.println("[err] no RAM for tft35_parlio bands");
-  LOG.printf("[boot] after display: heap=%u largest=%u\n", (unsigned)ESP.getFreeHeap(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-#endif
   tft.setRotation(PROFILE_ROTATION);
   s_W = tft.width();
   s_H = tft.height();
   drawSplash();
 
   // Канал — до буферов кадров: его кольцу приёма нужен непрерывный блок, а после буферов
-  // ESP32 без PSRAM остаётся с кусками по ~16 КБ
-#if defined(ESPD_BOARD_ESP32_TFT35)
-  esp_rom_printf("[espdisp] %s, heap=%u, largest=%u; UART0 -> %u baud, bench %d\n", FW_NAME, (unsigned)ESP.getFreeHeap(),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESPD_UART_BAUD, ESPD_BENCH);
-  if (!Link::begin(ESPD_UART_BAUD, 16384)) {
-#else
+  // без PSRAM остаётся с кусками поменьше
   if (!Link::begin(16384)) {
-#endif
     fatal(LINK_NAME " link init failed");
     return;
   }
   s_freeQ = xQueueCreate(NUM_BUFS, 1);
   s_readyQ = xQueueCreate(NUM_BUFS, 1);
-#if HAVE_BUF_RESIZE
-  s_bufDone = xSemaphoreCreateBinary();
-#endif
-#if HAVE_BUF_RESIZE
-  // Режим USB — после перезагрузки по HELLO (см. объявления выше). Метка живёт одну загрузку.
-  s_usbMode = esp_reset_reason() == ESP_RST_SW && s_rtcMode == RTC_MODE_USB;
-  s_rtcMode = 0;
-  if (s_usbMode) {
-    bool big = false;
-    for (uint32_t c = BUF_PAYLOAD_USB; c > BUF_PAYLOAD_SMALL && !big; c -= 4096) {
-      if (!allocBufs(c)) continue;
-      if (ESP.getFreeHeap() >= USB_HEAP_RESERVE) {
-        s_bufPayload = c;
-        big = true;
-      } else {
-        freeBufs();
-      }
-    }
-    s_bufFlags = big ? 8 : 9;  // 9: буферы побольше не нашлись — остались малые
-    s_usbSeen = true;          // ПК за кабелем: радио не стартует само
-    s_bufLargestKb = (uint8_t)min<size_t>(255, heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024);
-  }
-#endif
-  if (!s_bufs[0] && !allocBufs(BUF_PAYLOAD_SMALL)) {
+  if (!allocBufs(BUF_PAYLOAD)) {
     fatal("no RAM for frame buffers (%u B x %d), heap=%u, largest=%u", (unsigned)bufPacket(), NUM_BUFS,
           (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     return;
   }
   for (uint8_t i = 0; i < NUM_BUFS; i++) xQueueSend(s_freeQ, &i, 0);
-#if OUT_PIPELINE
-  s_outQ = xQueueCreate(8, sizeof(OutItem));
-  s_outIdle = xSemaphoreCreateBinary();
-  for (Dec &d : s_dec) d.halfFree = xSemaphoreCreateCounting(2, 1);
-#endif
-#if DUAL_DECODE
-  s_decJobQ = xQueueCreate(1, sizeof(DecJob));
-  s_decDoneQ = xQueueCreate(1, sizeof(DecDone));
-#endif
-#if HAVE_WIFI
   s_asmMutex = xSemaphoreCreateMutex();  // до rx_task: он проверяет тайм-аут сборки UDP
-#endif
-#if portNUM_PROCESSORS > 1
-  // Два ядра (ESP32): декод (~60 мс на кадр 480×320) — на ядре 1; приём и вывод на шину (~40 мс) — на ядре 0.
-  // Вывод ниже приоритетом, чем rx_task (5) и AsyncUDP (3): в одной задаче с декодом без закрепления он отнимал
-  // процессор у AsyncUDP — фрагменты терялись, ACK опаздывали на 1.5 с
-  xTaskCreatePinnedToCore(rxTask, "rx", 4096, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(outTask, "out", 4096, nullptr, 2, nullptr, 0);
-  xTaskCreatePinnedToCore(renderTask, "render", 6144, nullptr, 4, nullptr, 1);
-  // Нижний JPEG кадра ESPD_ENC_JPEG_SPLIT — ниже вывода (2): тот только раскладывает полосы и ждёт DMA
-  xTaskCreatePinnedToCore(decTask, "dec", 6144, nullptr, 1, nullptr, 0);
-#else
   xTaskCreate(rxTask, "rx", 4096, nullptr, 5, nullptr);
   xTaskCreate(renderTask, "render", 6144, nullptr, 4, nullptr);
-#endif
-#if HAVE_WIFI
   s_wifiQ = xQueueCreate(4, sizeof(WifiCmd));
   xTaskCreate(wifiTask, "wifi", 6144, nullptr, 2, nullptr);
-#endif
-  LOG.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u (largest %u), wifi=%d\n", FW_NAME, PROFILE_NAME, s_W, s_H,
+  LOG.printf("[%s] %s %ux%u, буферы %u×%u Б, heap=%u (largest %u))\n", FW_NAME, PROFILE_NAME, s_W, s_H,
              NUM_BUFS, (unsigned)bufPacket(), (unsigned)ESP.getFreeHeap(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), HAVE_WIFI);
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
 void loop() { vTaskDelete(nullptr); }

@@ -1,12 +1,12 @@
 """Wi-Fi платы по USB: задать сеть и пароль, посмотреть состояние, найти сети, забыть сеть.
 
-  python -m espdisp.wifi --port COM9                       # состояние
-  python -m espdisp.wifi --port COM9 --scan                # сети вокруг платы
-  python -m espdisp.wifi --port COM9 --ssid MyNet          # пароль спросит скрыто (не попадёт в историю)
-  python -m espdisp.wifi --port COM9 --ssid Guest --open   # открытая сеть без пароля
-  python -m espdisp.wifi --port COM9 --forget              # стереть сеть из платы (останется include/secrets.h, если есть)
-  python -m espdisp.wifi --port COM9 --on                  # включить радио (до следующего подключения по USB)
-  python -m espdisp.wifi --port COM9 --off                 # выключить радио и не включать само
+  python -m espdisp.wifi --port COM12                       # состояние
+  python -m espdisp.wifi --port COM12 --scan                # сети вокруг платы
+  python -m espdisp.wifi --port COM12 --ssid MyNet          # пароль спросит скрыто (не попадёт в историю)
+  python -m espdisp.wifi --port COM12 --ssid Guest --open   # открытая сеть без пароля
+  python -m espdisp.wifi --port COM12 --forget              # стереть сеть из платы (останется include/secrets.h, если есть)
+  python -m espdisp.wifi --port COM12 --on                  # включить радио (до следующего подключения по USB)
+  python -m espdisp.wifi --port COM12 --off                 # выключить радио и не включать само
 
 По USB плата Wi-Fi не использует: после HELLO радио выключено (мешает потоку), без HELLO ~3 с после включения платы
 оно стартует само. Настройка сети и поиск включают радио на время работы с платой.
@@ -44,7 +44,7 @@ def wait_result(dev, timeout):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", required=True, help="USB-порт платы (COM9, /dev/tty.usbmodem…)")
+    ap.add_argument("--port", required=True, help="USB-порт платы (COM12, /dev/tty.usbmodem…)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ssid", help="задать сеть (имя)")
     g.add_argument("--scan", action="store_true", help="найти сети вокруг платы")
@@ -54,11 +54,10 @@ def main():
     ap.add_argument("--password", help="пароль (лучше не указывать — спросит скрыто)")
     ap.add_argument("--open", action="store_true", help="открытая сеть без пароля")
     ap.add_argument("--timeout", type=float, default=20, help="сколько ждать подключения, с")
-    ap.add_argument("--baud", type=int, default=proto.SERIAL_BAUD, help="скорость UART платы (ESP32 + CP2102)")
     args = ap.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
-    dev = SerialLink(args.port, args.baud)
+    dev = SerialLink(args.port)
     try:
         caps = dev.connect()
         print(f"[wifi] плата {caps.firmware} на {args.port}")

@@ -24,8 +24,3 @@ host/.venv/
 __pycache__/
 logs/
 
-# Набор JPEG этапа 0 переноса на C6: в нём снимок монитора — собирать host/tools/make_bench480.py
-data/jpegbench480/
-
-# Веб-приложение — отдельный проект со своим git
-espdisp-web/

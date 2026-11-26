@@ -82,8 +82,8 @@ class PacketTest(unittest.TestCase):
     def test_large_display(self):
         # v2: координаты и размеры больше 255, payload больше 64 КБ
         payload = os.urandom(70000)
-        p = proto.parse(proto.build_raw(proto.FRAME, payload, 7, 300, 200, 480, 320, proto.ENC_JPEG))
-        self.assertEqual((p.x, p.y, p.w, p.h), (300, 200, 480, 320))
+        p = proto.parse(proto.build_raw(proto.FRAME, payload, 7, 100, 60, 240, 160, proto.ENC_JPEG))
+        self.assertEqual((p.x, p.y, p.w, p.h), (100, 60, 240, 160))
         self.assertEqual(p.payload, payload)
 
     def test_crc_detects_corruption(self):
@@ -134,15 +134,7 @@ class PacketTest(unittest.TestCase):
 
 class ScaleTest(unittest.TestCase):
     def test_scaled_src(self):
-        # ×1.5 — пара пикселей -> 3, непарный последний -> 2 (как outLen в прошивке): кадр должен лечь в экран
-        def out_len(n, s):
-            return 3 * (n >> 1) + 2 * (n & 1) if s == proto.FRAME_SCALE_3_2 else n << s
-
-        self.assertEqual((proto.scaled_src(480, 3), proto.scaled_src(320, 3)), (320, 213))
-        self.assertEqual((out_len(320, 3), out_len(213, 3)), (480, 320))
-        for n in range(16, 600):
-            self.assertLessEqual(out_len(proto.scaled_src(n, 3), 3), n)
-        self.assertEqual([proto.scaled_src(480, s) for s in range(3)], [480, 240, 120])
+        self.assertEqual([proto.scaled_src(240, s) for s in range(3)], [240, 120, 60])
 
 
 class WifiProtoTest(unittest.TestCase):

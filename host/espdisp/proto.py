@@ -25,19 +25,13 @@ WIFI_STATE_NAMES = ["сеть не задана", "подключение…", "
 WIFI_SOURCE_NAMES = ["нет", "include/secrets.h", "NVS (задана по USB)"]
 SCAN_LAST, SCAN_EMPTY = 1, 2
 ENC_RAW565, ENC_JPEG = 0, 1
-# Два JPEG шириной w (верх и низ): [u32 LE длина верхнего][верхний][нижний]; плата с двумя ядрами декодирует
-# их параллельно (прошивка 0.6+, CAPS.enc_mask)
-ENC_JPEG_SPLIT = 2
-# FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода; прошивка 0.5+)
+# FRAME.flags, биты 0–1 — s: кадр w×h растягивается платой в 2^s раз (меньше байт и декода)
 FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
-# s = 3 — растяжение ×1.5 (480x320 из 320x213), если плата объявила CAPS_SCALE_3_2 в CAPS.enc_mask (бит 7 — не
-# кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
-FRAME_SCALE_3_2, CAPS_SCALE_3_2 = 3, 0x80
 
 
 def scaled_src(n, s):
     """Сторона кадра, который ПК шлёт для стороны экрана n при растяжении s (FRAME.flags)."""
-    return n * 2 // 3 if s == FRAME_SCALE_3_2 else n >> s
+    return n >> s
 ACK_OK, ACK_DECODE_ERROR, ACK_DROPPED, ACK_RX_ERROR = 0, 1, 2, 3
 ACK_UNKNOWN_ID = 0xFFFF  # ACK_RX_ERROR: заголовок битого пакета не разобрать
 
@@ -45,13 +39,13 @@ HDR = struct.Struct("<2sBBHBBHHHHBBHI")  # 24 байта
 CAPS_FMT = struct.Struct("<HHBBBBI24s16s")
 ACK_FMT = struct.Struct("<HBBI")
 STATS_FMT = struct.Struct("<IIIIIIIHH")
-DIAG_FMT = struct.Struct("<10IBBBB")
+DIAG_FMT = struct.Struct("<6IBB")
 WIFI_SET_FMT = struct.Struct("<B33s65s")
 WIFI_STATUS_FMT = struct.Struct("<BBbB4sB3x33s")
 WIFI_SCAN_FMT = struct.Struct("<BBBbBB33s")
 
 assert HDR.size == 24
-assert DIAG_FMT.size == 44  # = static_assert в proto.h
+assert DIAG_FMT.size == 26  # = static_assert в proto.h
 assert (WIFI_SET_FMT.size, WIFI_STATUS_FMT.size, WIFI_SCAN_FMT.size) == (99, 45, 39)  # = static_assert в proto.h
 
 
@@ -106,18 +100,12 @@ class Stats:
 class Diag:
     frames_rx: int  # накопительные — с загрузки платы
     decode_errors: int
-    uart_fifo_ovf: int
-    uart_ring_full: int
-    uart_line_err: int
     nack_sent: int
-    ring_peak: int  # за период (с прошлого DIAG)
-    rx_proc_peak_us: int
+    rx_proc_peak_us: int  # за период (с прошлого DIAG)
     min_free_heap: int
     largest_block: int
     wifi_state: int
     buf_kb: int  # размер приёмного буфера платы, КБ
-    buf_flags: int = 0  # последняя смена размера: 1 — нет памяти, 2 — не дождались, 4 — состоялась
-    buf_largest_kb: int = 0  # самый большой свободный блок перед выделением, КБ
 
 
 @dataclass
@@ -195,9 +183,8 @@ def cobs_decode(enc: bytes):
 
 
 UDP_PORT = 5005
-# Скорость последовательного канала: UART-мост платы (ESP32 + CP2102: ESPD_UART_BAUD в platformio.ini).
-# USB Serial/JTAG (C6/C3) её не использует — работает с любой.
-SERIAL_BAUD = 1500000
+# pyserial требует скорость, USB Serial/JTAG платы её игнорирует
+SERIAL_BAUD = 115200
 UDP_FRAG = 1400  # payload фрагмента FRAME по UDP (все, кроме последнего)
 
 
@@ -253,8 +240,7 @@ def parse_stats(p: Packet) -> Stats:
 
 
 def parse_diag(p: Packet) -> Diag:
-    *v, wifi, buf_kb, flags, largest = DIAG_FMT.unpack(p.payload[: DIAG_FMT.size])
-    return Diag(*v, wifi, buf_kb, flags, largest)
+    return Diag(*DIAG_FMT.unpack(p.payload[: DIAG_FMT.size]))
 
 
 def _cstr(b: bytes) -> str:

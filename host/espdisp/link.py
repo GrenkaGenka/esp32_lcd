@@ -17,7 +17,7 @@ from . import proto
 class BaseLink:
     expire_s = 0.5  # ACK старше считаем потерянным (нижняя граница, см. _expire)
     EXPIRE_LAT_K = 2.5  # и не раньше, чем через 2.5 × средней задержки ACK
-    # Канал без перестановок (UART): плата отвечает на кадры по порядку, поэтому ACK кадра X означает, что более
+    # Канал без перестановок (USB): плата отвечает на кадры по порядку, поэтому ACK кадра X означает, что более
     # старые кадры, чей ACK не пришёл, потеряны — слот окна освобождаем сразу, не ждём тайм-аута
     ordered = False
 
@@ -171,7 +171,7 @@ class BaseLink:
         return False
 
     def _expire(self):
-        """Порог «ACK потерян». Медленной плате (ESP32 + 480x320: ACK ~200 мс) фиксированных 250 мс мало:
+        """Порог «ACK потерян». Медленной плате (ACK за ~200 мс) фиксированных 250 мс мало:
         хост досылал кадры, которые плата не успевала принять, — лавина сбросов и потерь UDP."""
         return max(self.expire_s, self.EXPIRE_LAT_K * self._lat) if self._lat else self.expire_s
 
@@ -200,10 +200,10 @@ class SerialLink(BaseLink):
     expire_s = 0.35
     EXPIRE_LAT_K = 2.0
 
-    def __init__(self, port, baud=proto.SERIAL_BAUD):
+    def __init__(self, port):
         super().__init__()
         self.port = port
-        self.baud = baud
+        self.baud = proto.SERIAL_BAUD
         self.name = port
         self.ser = None
         self.parser = proto.StreamParser()
@@ -211,7 +211,7 @@ class SerialLink(BaseLink):
     def connect(self, timeout=5.0):
         s = serial.Serial()
         s.port, s.baudrate, s.timeout, s.write_timeout = self.port, self.baud, 0.05, 2
-        s.dtr = False  # линии управляют сбросом чипа (USB Serial/JTAG и автосброс DevKit на CP2102) — не трогать
+        s.dtr = False  # линии управляют сбросом чипа (USB Serial/JTAG) — не трогать
         s.rts = False
         s.open()
         self.ser = s
@@ -393,7 +393,7 @@ def discover(timeout=1.2):
     return sorted(found.items())
 
 
-def open_link(port=None, host=None, baud=proto.SERIAL_BAUD):
+def open_link(port=None, host=None):
     if host == "auto":
         devs = discover()
         if not devs:
@@ -402,4 +402,4 @@ def open_link(port=None, host=None, baud=proto.SERIAL_BAUD):
         print(f"[host] найдена плата {host}: {devs[0][1].firmware}" + (f" (ещё {len(devs) - 1})" if len(devs) > 1 else ""))
     if host:
         return UdpLink(host)
-    return SerialLink(port, baud)
+    return SerialLink(port)

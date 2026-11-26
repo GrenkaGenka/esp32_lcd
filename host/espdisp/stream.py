@@ -1,10 +1,9 @@
 """Цикл стриминга: захват -> масштаб -> кодек -> отправка с ACK-окном, адаптивное качество, статистика.
-Отправка — в отдельном потоке: пока уходит кадр (по UART 1.5 Мбод 4 КБ — ~38 мс), готовится следующий;
+Отправка — в отдельном потоке: пока уходит кадр, готовится следующий;
 ждущий отправки кадр заменяется более свежим."""
 
 import io
 import os
-import struct
 import threading
 import time
 
@@ -19,32 +18,15 @@ Q_FALLBACK_STEP = 5  # фиксированный режим: шаг сниже�
 
 
 def _jpeg(img, quality, subsampling, optimize=True):
-    """optimize — таблицы Хаффмана под кадр: на 5–20% меньше байт (канал UART полон), кодирование дольше на ~0.3 мс."""
+    """optimize — таблицы Хаффмана под кадр: на 5–20% меньше байт, кодирование дольше на ~0.3 мс."""
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=quality, subsampling=subsampling, optimize=optimize, progressive=False)
     return buf.getvalue()
 
 
-# Доля верхнего JPEG кадра ENC_JPEG_SPLIT. Верх декодирует ядро 1, низ — ядро 0, которое ещё раскладывает для DMA
-# полосы обеих половин: при 160/160 низ шёл 44 мс против 26.5 у верха (docs/tests_tft35.md, T6)
-SPLIT_TOP = 0.6
-
-
-def split_row(h):
-    """Граница верхнего JPEG: SPLIT_TOP высоты, кратно 16 (MCU при 4:2:0); 0 — не делить (части меньше 16 строк)."""
-    hs = round(h * SPLIT_TOP / 16) * 16
-    return hs if 16 <= hs <= h - 16 else 0
-
-
-def encode(img, enc, quality, subsampling, split=False, optimize=True):
-    """split — кадр двумя JPEG (верх и низ) для декода на двух ядрах платы (ENC_JPEG_SPLIT)."""
+def encode(img, enc, quality, subsampling, optimize=True):
     if enc == "raw":
         return to_rgb565_be(img), proto.ENC_RAW565
-    hs = split_row(img.height) if split else 0
-    if hs:
-        a = _jpeg(img.crop((0, 0, img.width, hs)), quality, subsampling, optimize)
-        b = _jpeg(img.crop((0, hs, img.width, img.height)), quality, subsampling, optimize)
-        return struct.pack("<I", len(a)) + a + b, proto.ENC_JPEG_SPLIT
     return _jpeg(img, quality, subsampling, optimize), proto.ENC_JPEG
 
 
@@ -68,12 +50,11 @@ def connect_loop(dev, rotate=None, log=print, stop=None):
 
 class Streamer:
     def __init__(self, dev, src, enc="jpeg", quality=95, subsampling=2, fps=30, window=2,
-                 mode="fit", adaptive=True, rotate=None, log=print, scale=0, split=False, optimize=True, on_row=None):
+                 mode="fit", adaptive=True, rotate=None, log=print, scale=0, optimize=True, on_row=None):
         self.dev, self.src = dev, src
         self.enc, self.subsampling, self.fps = enc, subsampling, fps
         self.window, self.mode, self.rotate, self.log = window, mode, rotate, log
-        self.scale = scale  # FRAME.flags: кадр в 2^scale раз меньше по стороне (3 — в 1.5), плата растягивает сама
-        self.split = split  # кадр двумя JPEG, если плата умеет (CAPS.enc_mask)
+        self.scale = scale  # FRAME.flags: кадр в 2^scale раз меньше по стороне, плата растягивает сама
         self.optimize = optimize  # таблицы Хаффмана под кадр
         self.ctl = AdaptiveQuality(fps, q_start=quality, q_max=quality) if adaptive and enc == "jpeg" else None
         self.quality = quality
@@ -93,12 +74,6 @@ class Streamer:
         if self.enc == "raw" and not caps.enc_mask & (1 << proto.ENC_RAW565):
             self.log("[host] плата не принимает RAW565 (кадр больше её буфера) — используйте --enc jpeg")
             return
-        split = self.split and self.enc == "jpeg" and bool(caps.enc_mask & (1 << proto.ENC_JPEG_SPLIT))
-        if self.split and not split:
-            self.log("[host] плата не принимает кадр из двух JPEG (нужна прошивка 0.6+ на двух ядрах) — один JPEG")
-        if self.scale == proto.FRAME_SCALE_3_2 and not caps.enc_mask & proto.CAPS_SCALE_3_2:
-            self.log("[host] плата не растягивает ×1.5 (нужна прошивка 0.7+ на ESP32-C6 + шилд 3.5\") — шлю ×2")
-            self.scale = 1
         self._lock = threading.Condition()
         self._acc = self._new_acc()
         self._cap_t = {}  # frame_id -> момент начала захвата (для e2e)
@@ -109,14 +84,14 @@ class Streamer:
         sender = threading.Thread(target=self._sender, name="espdisp-send", daemon=True)
         sender.start()
         try:
-            self._produce(caps, split, duration, stop)
+            self._produce(caps, duration, stop)
         finally:
             with self._lock:
                 self._running = False
                 self._lock.notify_all()
             sender.join(2)
 
-    def _produce(self, caps, split, duration, stop):
+    def _produce(self, caps, duration, stop):
         """Захват -> масштаб -> кодек в темпе fps; кадр — в _pending для потока отправки."""
         dev = self.dev
         t_start = t_rep = time.perf_counter()
@@ -151,7 +126,7 @@ class Streamer:
             fw, fh = proto.scaled_src(caps.width, self.scale), proto.scaled_src(caps.height, self.scale)
             img = fit_frame(frame, fw, fh, self.mode, self.src.order)
             t2 = time.perf_counter()
-            payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)
+            payload, enc = encode(img, self.enc, self.quality, self.subsampling, self.optimize)
             size0 = len(payload)
             fb_q = self.quality
             if self.fixed:
@@ -159,19 +134,19 @@ class Streamer:
                 # низким q только сам (до Q_FLOOR) и считается (fallback) — иначе он вовсе не показывался бы
                 while enc != proto.ENC_RAW565 and len(payload) > caps.max_payload and fb_q > Q_FLOOR:
                     fb_q = max(Q_FLOOR, fb_q - Q_FALLBACK_STEP)
-                    payload, enc = encode(img, self.enc, fb_q, self.subsampling, split, self.optimize)
+                    payload, enc = encode(img, self.enc, fb_q, self.subsampling, self.optimize)
                 if fb_q < self.quality:
                     with self._lock:
                         self._acc["fb"] += 1
                         self._acc["fb_q"] = min(self._acc["fb_q"], fb_q)
-            # Кадр больше буфера платы (ESP32 без PSRAM — 18 КБ на 480x320): снижать q, пока JPEG не влезет
+            # Кадр больше буфера платы (CAPS.max_payload): снижать q, пока JPEG не влезет
             # (адаптивный режим: q снижается и дальше остаётся сниженным)
             while (not self.fixed and enc != proto.ENC_RAW565 and len(payload) > caps.max_payload
                    and self.quality > Q_FLOOR):
                 self.quality = max(Q_FLOOR, self.quality - 10)
                 if self.ctl:
                     self.ctl.q = self.quality
-                payload, enc = encode(img, self.enc, self.quality, self.subsampling, split, self.optimize)
+                payload, enc = encode(img, self.enc, self.quality, self.subsampling, self.optimize)
             if len(payload) > caps.max_payload:
                 with self._lock:
                     self._acc["big"] += 1
@@ -290,14 +265,11 @@ class Streamer:
             row.update(dev_fps=s.fps, dev_crc=s.crc_errors, dev_frm=s.framing_errors, dev_drop=s.frames_dropped,
                        udp_lost=s.udp_lost, heap=s.free_heap, dev_rx_kb=s.rx_bytes / 1024)
         if dg:
-            row.update(dev_frames_rx=dg.frames_rx, dev_dec_err=dg.decode_errors, dev_fifo_ovf=dg.uart_fifo_ovf,
-                       dev_ring_full=dg.uart_ring_full, dev_line_err=dg.uart_line_err, dev_nack=dg.nack_sent,
-                       dev_ring_peak=dg.ring_peak, dev_proc_peak_us=dg.rx_proc_peak_us,
-                       dev_min_heap=dg.min_free_heap, dev_largest=dg.largest_block, dev_wifi=dg.wifi_state,
-                       dev_buf_kb=dg.buf_kb, dev_buf_flags=dg.buf_flags, dev_buf_largest_kb=dg.buf_largest_kb)
+            row.update(dev_frames_rx=dg.frames_rx, dev_dec_err=dg.decode_errors, dev_nack=dg.nack_sent,
+                       dev_proc_peak_us=dg.rx_proc_peak_us, dev_min_heap=dg.min_free_heap,
+                       dev_largest=dg.largest_block, dev_wifi=dg.wifi_state, dev_buf_kb=dg.buf_kb)
         # Приращения накопительных счётчиков платы за секунду: что именно потерялось в этой секунде
-        cum = {n: row[n] for n in ("dev_crc", "dev_frm", "dev_frames_rx", "dev_fifo_ovf", "dev_ring_full",
-                                    "dev_line_err", "dev_nack", "dev_dec_err") if n in row}
+        cum = {n: row[n] for n in ("dev_crc", "dev_frm", "dev_frames_rx", "dev_nack", "dev_dec_err") if n in row}
         prev = self._prev_dev
         for n, v in cum.items():
             row["d" + n[3:]] = v - prev[n] if prev and n in prev else 0
@@ -325,8 +297,8 @@ class Streamer:
             f"[loss] size {row['size_min']}/{row['size_avg']:.0f}/{row['size_max']} Б  oversize {row['oversize']}  "
             f"fallback {row['fallback']}" + (f" (q до {row['fb_qmin']})" if row["fallback"] else "") + "  "
             f"expired {row['expired']} lost_order {row['lost_order']} nack {row['nack']} rxerr {row['rxerr']}"
-            + (f" | dev: Δcrc {row['d_crc']} Δfrm {row['d_frm']} Δfifo_ovf {row['d_fifo_ovf']} Δring_full {row['d_ring_full']} "
-               f"Δline_err {row['d_line_err']} ring_peak {row['dev_ring_peak']} proc_peak {row['dev_proc_peak_us']}us "
+            + (f" | dev: Δcrc {row['d_crc']} Δfrm {row['d_frm']} Δnack {row['d_nack']} "
+               f"proc_peak {row['dev_proc_peak_us']}us "
                f"rx_gap {row['dev_rx_gap']} min_heap {row['dev_min_heap']}" if "dev_frames_rx" in row else "")
         )
         if self.ctl:

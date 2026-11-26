@@ -1,19 +1,20 @@
 // ============================================================
 // Фаза 1 — дисплей на DMA (LovyanGFX), тест-паттерны и бенчмарк SPI
-// Логи и команды — Serial (UART0 / CH343, COM8), 115200
+// Логи и команды — Serial, 115200 — USB CDC (ARDUINO_USB_CDC_ON_BOOT=1), тот же COM-порт, что и прошивка
 // Команды: help | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1>
 //          spi <МГц> | bench | anim <кадров> | tour | gram | restore
 // После старта: bars -> bench -> anim -> визуальный тур по кругу (до любого ввода)
-// gram — разметка всей GRAM 132×162 для калибровки offset нового модуля
+// gram — разметка всей GRAM 240×320 для калибровки offset нового модуля
 // ============================================================
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 
-#include "display/lgfx_st7735.hpp"
+#include "display/lgfx_st7789.hpp"
 
-static LGFX_ST7735 tft;
+static LGFX_ST7789 tft;
+static constexpr uint16_t GRAM_MAX_W = ST7789_MAX_W, GRAM_MAX_H = ST7789_MAX_H;
 
 // Кадровый буфер в DMA-памяти, байты уже в порядке панели (RGB565 big-endian)
 static lgfx::swap565_t *fb = nullptr;
@@ -180,13 +181,13 @@ static void runAnim(int frames) {
                 tft.spiClock() / 1e6);
 }
 
-// Разметка всей GRAM 132×162 (rotation 0, offset 0): у каждого края линии 1 px на отступах
+// Разметка всей GRAM (240×320; rotation 0, offset 0): у каждого края линии 1 px на отступах
 // 0..4 — красная, зелёная, синяя, жёлтая, белая. Самая внешняя видимая линия на стороне
 // = сколько пикселей GRAM спрятано за краем стекла с этой стороны.
 static void drawGram() {
   static const uint16_t ring[] = {C_RED, C_GREEN, C_BLUE, C_YELLOW, C_WHITE};
   tft.setRotation(0);
-  tft.setGeometry(ST7735_MAX_W, ST7735_MAX_H, ST7735_MAX_W, ST7735_MAX_H, 0, 0);
+  tft.setGeometry(GRAM_MAX_W, GRAM_MAX_H, GRAM_MAX_W, GRAM_MAX_H, 0, 0);
   const int w = W(), h = H();
   tft.startWrite();
   tft.fillScreen(C_BLACK);
@@ -302,6 +303,10 @@ static void handle(String line) {
 
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  // Serial — USB CDC (C3 SuperMini): без терминала на стороне ПК вывод теряется, ждём его до 5 с
+  for (uint32_t t0 = millis(); !Serial && millis() - t0 < 5000;) delay(10);
+#endif
   delay(300);
   Serial.printf("\n=== DISPTEST profile=%s %ux%u spi=%.2fMHz ===\n", DISPLAY_PROFILE.name,
                 DISPLAY_PROFILE.width, DISPLAY_PROFILE.height, DISPLAY_PROFILE.spi_hz / 1e6);

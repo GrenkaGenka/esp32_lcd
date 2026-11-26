@@ -1,22 +1,22 @@
 # Источники изображения
 
-Все команды — из папки `host`, интерпретатор `host/.venv` (`.venv\Scripts\python`). Связь: `--port COM13` (UART)
-или `--host espdisp.local` (Wi-Fi). Порт COM13 занимает только одна программа — host-приложение **или** браузер.
+Все команды — из папки `host`, интерпретатор `host/.venv` (`.venv\Scripts\python`). Связь: `--port COM12` (USB Serial/JTAG ESP32-C3 SuperMini)
+или `--host espdisp.local` (Wi-Fi). Порт COM12 занимает только одна программа — host-приложение **или** браузер.
 Сеть Wi-Fi платы — `docs/wifi.md`.
 
 ## A. Монитор, область, окно (host-приложение)
 
 ```
 python -m espdisp --list                                     # мониторы (номера с 1) и окна
-python -m espdisp --port COM13                               # главный монитор целиком
-python -m espdisp --port COM13 --monitor 2 --mode fill
-python -m espdisp --port COM13 --region 0,0,960,640          # область монитора x,y,w,h (физ. пиксели)
-python -m espdisp --port COM13 --pick                        # рамка мышью (Shift — свободно, колесо — монитор)
-python -m espdisp --port COM13 --window vlc --mode fill      # окно: часть заголовка, процесс или hwnd 0x...
-python -m espdisp --port COM13 --window chrome --region 0,80,1440,960   # область внутри окна
-python -m espdisp --port COM13 --rotate 0                    # портрет
-python -m espdisp --port COM13 --scale 2                     # кадр 240×160, плата растягивает ×2 (меньше байт и декода)
-python -m espdisp --host espdisp.local --split               # кадр двумя JPEG: декод на двух ядрах (по UART — медленнее)
+python -m espdisp --port COM12                               # главный монитор целиком
+python -m espdisp --port COM12 --monitor 2 --mode fill
+python -m espdisp --port COM12 --region 0,0,960,640          # область монитора x,y,w,h (физ. пиксели)
+python -m espdisp --port COM12 --pick                        # рамка мышью (Shift — свободно, колесо — монитор)
+python -m espdisp --port COM12 --window vlc --mode fill      # окно: часть заголовка, процесс или hwnd 0x...
+python -m espdisp --port COM12 --window chrome --region 0,80,1440,960   # область внутри окна
+python -m espdisp --port COM12 --rotate 0                    # ориентация картинки (экран квадратный)
+python -m espdisp --port COM12 --scale 2                     # кадр 120×120, плата растягивает ×2 (в 4 раза меньше байт и декода, ценой резкости)
+python -m espdisp --host espdisp.local                         # по Wi-Fi
 ```
 
 | Режим `--mode` | Что делает | Когда |
@@ -25,7 +25,7 @@ python -m espdisp --host espdisp.local --split               # кадр двум
 | `fill` | заполнить экран, лишнее обрезать по краям | видео, окна с «полями» |
 | `stretch` | растянуть без сохранения пропорций | — |
 
-Поворот `--rotate` применяет прошивка (CONFIG), host берёт размер кадра из ответа CAPS (480×320 или 320×480).
+Поворот `--rotate` применяет прошивка (CONFIG), host берёт размер кадра из ответа CAPS (у ST7789 240×240 — квадрат, поворот только меняет ориентацию картинки).
 
 **Окно** (`--window`):
 - захватывается содержимое без рамки и заголовка (`--window-frame` — вместе с ними);
@@ -40,5 +40,5 @@ macOS: `--list`/`--window` через Quartz + захват `mss` — напис
 
 ## D. Вкладка браузера (Web Serial)
 
-Веб-приложение вынесено в отдельный проект **`espdisp-web/`** (свой git, свой README и docs) — запуск, источники, Wi-Fi-мост и устройство страницы описаны там. Протокол ESPD v2 общий: `include/proto.h` ↔ `host/espdisp/proto.py` ↔ `espdisp-web/web/espd.js`.
+Веб-приложение вынесено в отдельный проект **`espdisp-web`** (папка рядом: `..\espdisp-web`) (свой git, свой README и docs) — запуск, источники, Wi-Fi-мост и устройство страницы описаны там. Протокол ESPD v2 общий: `include/proto.h` ↔ `host/espdisp/proto.py` ↔ `espdisp-web/web/espd.js`.
 
