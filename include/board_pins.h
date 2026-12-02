@@ -8,7 +8,7 @@
 
 // --- Дисплей (SPI2) ---
 #define PIN_TFT_SCK   6   // IO_MUX FSPICLK;  вывод модуля SCL / SCK
-#define PIN_TFT_MOSI  5   // через матрицу GPIO (до 40 МГц); вывод модуля SDA / MOSI. IO_MUX-пин FSPID — GPIO7, на этой плате мёртвый
+#define PIN_TFT_MOSI  7   // IO_MUX FSPID; вывод модуля SDA / MOSI
 #define PIN_TFT_DC    4   // вывод модуля DC / A0 / RS
 #define PIN_TFT_RST   3   // вывод модуля RES / RST
 // CS: у 7-выводных модулей 240×240 (GND VCC SCL SDA RES DC BLK) вывода CS нет — он сидит на GND внутри модуля,
