@@ -33,6 +33,8 @@ FRAME_SCALE_MASK, FRAME_SCALE_MAX = 0x03, 2
 # s = 3 — растяжение ×1.5 (480x320 из 320x213), если плата объявила CAPS_SCALE_3_2 в CAPS.enc_mask (бит 7 — не
 # кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
 FRAME_SCALE_3_2, CAPS_SCALE_3_2 = 3, 0x80
+# Плата выводит 555 (зелёный 5 бит, как R и B): RAW565 и точные цвета — на сетке 555 без дизера (бит 6 enc_mask)
+CAPS_555 = 0x40
 
 
 def scaled_src(n, s):

@@ -4,6 +4,11 @@
 // Команды: help | info | bars | frame | detail | rot <0..3> | inv <0|1> | rgb <0|1> | clk <МГц> | bench | anim <кадров>
 //          | drv <0..3> | tour | sniff | sniffg | bbh <N> | pdetail <0..2|1.5> | ptext <0..2|1.5> | pbench
 //          | psniff | reboot
+//          ровный цвет (зерно на однотонном): fill RRGGBB|HHHH | rect x y w h RRGGBB | cmp RRGGBB | ramp | invctl 0..2 | vcom HH
+//          | gamma lgfx|pos|neg | frm HH | factory | reset | regs
+//          реальный кадр со страницы (frame_jpg.h, host/tools/c6_frame_h.py): jinfo | jshow <способ> [1|1.5]
+//          | jcmp <A> <B> [1|1.5] | jdump y x0 [n]; способы jd | jdd | trunc | round | 555 | 666;
+//          fill6 RRGGBB — заливка в режиме 18 бит (666)
 // pdetail/pbench/psniff — этап 2, вывод кадра полосами (tft35_parlio.hpp): картинка ×1/×2/×4/×1.5, замер, анализатор;
 // ptext 1|1.5 — текст в разрешении источника, растянутый ×2 / ×1.5: сравнить читаемость.
 // sniff/sniffg — программный анализатор шины на 5 кГц (стык передач DMA; окно и пиксели LovyanGFX с DC).
@@ -23,6 +28,7 @@
 
 #include "display/lgfx_tft35_c6.hpp"
 #include "display/tft35_parlio.hpp"
+#include "dither_bn.h"
 
 static LGFX_TFT35_C6 *tft = nullptr;
 static Preferences prefs;
@@ -640,6 +646,513 @@ static void runPSniff() {
   Serial.printf("[psniff] итог %d/5\n", ok);
 }
 
+// ---------- Ровный цвет: зерно на однотонном ----------
+// Однотонный светлый фон на шилде выглядит зернистым, зерно привязано к пикселям экрана. Проверяем по шагам:
+// точная заливка (данные одинаковы во всех пикселях) против дизера страницы (rgb565 из espdisp-web: синий шум
+// по абсолютным x, y), затем регистры привода панели ILI9486 — инверсия (B4), VCOM (C5), гамма (E0/E1),
+// частота кадров (B1). Регистры не сохраняются: после reset или перезагрузки — как в LovyanGFX.
+
+static uint8_t s_invctl = 0x02, s_vcom = 0x12, s_frm = 0xA0;  // как в Panel_ILI9486 LovyanGFX 1.2.32
+static const char *s_gamma = "lgfx";
+static const uint8_t GAMMA_P[15] = {0x0F, 0x1F, 0x1C, 0x0C, 0x0F, 0x08, 0x48, 0x98, 0x37, 0x0A, 0x13, 0x04, 0x11, 0x0D, 0x00};
+static const uint8_t GAMMA_N[15] = {0x0F, 0x32, 0x2E, 0x0B, 0x0D, 0x05, 0x47, 0x75, 0x37, 0x06, 0x10, 0x03, 0x24, 0x20, 0x00};
+
+static void panelCmd(uint8_t cmd, const uint8_t *d = nullptr, int n = 0) {
+  tft->startWrite();
+  tft->writeCommand(cmd);
+  for (int i = 0; i < n; i++) tft->writeData(d[i]);
+  tft->endWrite();
+}
+
+static void printRegs() {
+  Serial.printf("[regs] invctl(B4)=%u (0 столбцы, 1 — 1 точка, 2 — 2 точки) vcom(C5)=0x%02X gamma=%s frm(B1)=0x%02X\n",
+                s_invctl, s_vcom, s_gamma, s_frm);
+}
+
+// Число из hex ("0x12", "12") — для регистров
+static int parseHex(const String &a) { return (int)strtol(a.c_str(), nullptr, 16); }
+
+// Цвет: "RRGGBB" — 8 бит на канал, в 565 усечением (как стоковый JPEGDEC); "HHHH" — готовый RGB565
+static bool parseColor(String a, uint8_t &r, uint8_t &g, uint8_t &b, uint16_t &c) {
+  a.trim();
+  if (a.startsWith("#")) a = a.substring(1);
+  const uint32_t v = (uint32_t)strtoul(a.c_str(), nullptr, 16);
+  if (a.length() == 6) {
+    r = v >> 16, g = v >> 8, b = v;
+    c = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+    return true;
+  }
+  if (a.length() == 4) {
+    c = (uint16_t)v;
+    const int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+    r = (r5 << 3) | (r5 >> 2), g = (g6 << 2) | (g6 >> 4), b = (b5 << 3) | (b5 >> 2);
+    return true;
+  }
+  return false;
+}
+
+// Уровень канала, как rgb565() страницы: точный уровень сетки — без дизера, иначе floor((v·n + T) / 255)
+static int ditherLevel(uint8_t v, int bits, int t) {
+  const int l = v >> (8 - bits), back = bits == 5 ? (l << 3) | (l >> 2) : (l << 2) | (l >> 4);
+  if (back == v) return l;
+  return (v * ((1 << bits) - 1) + t) / 255;
+}
+
+static uint16_t ditherPx(int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+  const int tr = DITHER_T[((y & 31) << 5) | (x & 31)];
+  const int tg = DITHER_T[(((y + 7) & 31) << 5) | ((x + 13) & 31)];
+  const int tb = DITHER_T[(((y + 19) & 31) << 5) | ((x + 23) & 31)];
+  return (uint16_t)(ditherLevel(r, 5, tr) << 11 | ditherLevel(g, 6, tg) << 5 | ditherLevel(b, 5, tb));
+}
+
+static void describe565(const char *tag, uint8_t r, uint8_t g, uint8_t b, uint16_t c) {
+  const int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+  Serial.printf("[%s] #%02X%02X%02X -> 565 0x%04X (R %d/31, G %d/63, B %d/31; точные 8 бит: %d %d %d)\n", tag, r, g, b,
+                c, r5, g6, b5, (r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2));
+}
+
+static void cmdFill(const String &arg) {
+  uint8_t r, g, b;
+  uint16_t c;
+  if (!parseColor(arg, r, g, b, c)) {
+    Serial.println("[fill] нужен цвет RRGGBB или RGB565 HHHH");
+    return;
+  }
+  tft->fillScreen(c);
+  describe565("fill", r, g, b, c);
+}
+
+// Левая половина — точная заливка (усечение, как стоковый JPEGDEC), правая — дизер страницы для того же цвета
+static void cmdCmp(const String &arg) {
+  uint8_t r, g, b;
+  uint16_t c;
+  if (!parseColor(arg, r, g, b, c) || arg.length() < 6) {
+    Serial.println("[cmp] нужен цвет RRGGBB");
+    return;
+  }
+  const int w = W(), h = H(), half = w / 2;
+  uint16_t *buf = (uint16_t *)band[0];
+  tft->fillRect(0, 0, half, h, c);
+  for (int y0 = 0; y0 < h; y0 += BAND_ROWS) {
+    const int rows = min(BAND_ROWS, h - y0), bw = w - half;
+    for (int y = 0; y < rows; y++)
+      for (int x = 0; x < bw; x++) buf[y * bw + x] = ditherPx(half + x, y0 + y, r, g, b);
+    tft->pushImage(half, y0, bw, rows, (const lgfx::rgb565_t *)buf);
+  }
+  describe565("cmp", r, g, b, c);
+  Serial.println("[cmp] слева — точная заливка этим уровнем, справа — дизер страницы (rgb565 из espdisp-web)");
+}
+
+// 8 вертикальных полос точных серых уровней 565 (слева направо — от белого к среднему)
+static void cmdRamp() {
+  static const uint8_t lv5[8] = {31, 30, 29, 28, 26, 24, 20, 16};
+  const int w = W(), h = H();
+  Serial.print("[ramp] полосы слева направо, R5/G6/B5:");
+  for (int i = 0; i < 8; i++) {
+    const int r5 = lv5[i], g6 = (r5 << 1) | (r5 >> 4);
+    const uint16_t c = (uint16_t)(r5 << 11 | g6 << 5 | r5);
+    tft->fillRect(i * w / 8, 0, (i + 1) * w / 8 - i * w / 8, h, c);
+    Serial.printf(" %d:%d/%d/%d", i + 1, r5, g6, r5);
+  }
+  Serial.println();
+}
+
+static void setGamma(const char *mode) {
+  const uint8_t *p = GAMMA_P, *n = GAMMA_N;
+  if (!strcmp(mode, "pos")) n = GAMMA_P;
+  else if (!strcmp(mode, "neg")) p = GAMMA_N;
+  else mode = "lgfx";
+  panelCmd(0xE0, p, 15);
+  panelCmd(0xE1, n, 15);
+  s_gamma = mode;
+}
+
+// Программный сброс и инициализация как в LovyanGFX, но без таблиц гаммы — у контроллера остаются заводские
+static void panelFactory() {
+  panelCmd(0x01);  // SWRESET
+  delay(150);
+  static const uint8_t pw1[] = {0x17, 0x15}, pw2[] = {0x41}, vm[] = {0x00, 0x12, 0x80}, frm[] = {0xA0},
+                       inv[] = {0x02}, dfun[] = {0x02, 0x22, 0x3B}, etm[] = {0xC6}, adj[] = {0xA9, 0x51, 0x2C, 0x82};
+  panelCmd(0xC0, pw1, 2);
+  panelCmd(0xC1, pw2, 1);
+  panelCmd(0xC5, vm, 3);
+  panelCmd(0xB1, frm, 1);
+  panelCmd(0xB4, inv, 1);
+  panelCmd(0xB6, dfun, 3);
+  panelCmd(0xB7, etm, 1);
+  panelCmd(0xF7, adj, 4);
+  panelCmd(0x11);  // SLPOUT
+  delay(120);
+  panelCmd(0x13);  // NORON (IDMOFF)
+  panelCmd(0x29);  // DISPON
+  delay(20);
+  tft->setRotation(tft->getRotation());  // COLMOD, MADCTL и сброс окна в LovyanGFX
+  tft->invertDisplay(prefs.getBool("inv", false));
+  s_invctl = 0x02, s_vcom = 0x12, s_frm = 0xA0, s_gamma = "factory";
+}
+
+static void panelReset() {
+  tft->init();
+  tft->invertDisplay(prefs.getBool("inv", false));
+  tft->setRotation(prefs.getUChar("rot", 1));
+  s_invctl = 0x02, s_vcom = 0x12, s_frm = 0xA0, s_gamma = "lgfx";
+}
+
+static String s_lastDraw;  // последняя картинка fill/cmp/ramp: после factory/reset рисуется заново
+
+// true — команда из этого раздела
+static bool handleFlat(const String &cmd, const String &arg) {
+  if (cmd == "fill") cmdFill(arg);
+  else if (cmd == "rect") {  // rect x y w h RRGGBB|HHHH — прямоугольник поверх текущей картинки
+    int x, y, w, h;
+    char col[16] = {};
+    uint8_t r, g, b;
+    uint16_t c;
+    if (sscanf(arg.c_str(), "%d %d %d %d %15s", &x, &y, &w, &h, col) != 5 || !parseColor(String(col), r, g, b, c)) {
+      Serial.println("[rect] нужно: rect x y w h RRGGBB|HHHH");
+      return true;
+    }
+    tft->fillRect(x, y, w, h, c);
+    Serial.printf("[rect] %d,%d %dx%d ", x, y, w, h);
+    describe565("rect", r, g, b, c);
+    return true;
+  } else if (cmd == "cmp") cmdCmp(arg);
+  else if (cmd == "ramp") cmdRamp();
+  else if (cmd == "invctl") {
+    s_invctl = (uint8_t)constrain(arg.toInt(), 0, 2);
+    panelCmd(0xB4, &s_invctl, 1);
+    printRegs();
+  } else if (cmd == "vcom") {
+    s_vcom = (uint8_t)parseHex(arg);
+    const uint8_t d[] = {0x00, s_vcom, 0x80};
+    panelCmd(0xC5, d, 3);
+    printRegs();
+  } else if (cmd == "gamma") {
+    setGamma(arg.c_str());
+    printRegs();
+  } else if (cmd == "frm") {
+    s_frm = (uint8_t)parseHex(arg);
+    panelCmd(0xB1, &s_frm, 1);
+    printRegs();
+  } else if (cmd == "factory" || cmd == "reset") {
+    if (cmd == "factory") panelFactory();
+    else panelReset();
+    printRegs();
+    if (s_lastDraw.length()) {
+      const int sp = s_lastDraw.indexOf(' ');
+      handleFlat(sp < 0 ? s_lastDraw : s_lastDraw.substring(0, sp), sp < 0 ? "" : s_lastDraw.substring(sp + 1));
+    }
+  } else if (cmd == "regs") printRegs();
+  else return false;
+  if (cmd == "fill" || cmd == "cmp" || cmd == "ramp") s_lastDraw = arg.length() ? cmd + " " + arg : cmd;
+  return true;
+}
+
+// ---------- Реальный кадр: что делает перевод 888 -> 565 (docs/c6_pixel_accuracy.md, раздел 8) ----------
+// Кадр, снятый со страницы (espdSaveFrame() в DevTools), вшит в прошивку: host/tools/c6_frame_h.py кадр.jpg пишет
+// frame_jpg.h. Канала, страницы и подбора q нет — вход всегда один и тот же. Один JPEG выводится разными способами:
+//   jd    — как espdisp: JPEGDEC в RGB565 (усечение), полосы Tft35Parlio, x1.5 — среднее соседей в 565;
+//   jdd   — то же с дизером JPEGDEC (как ESPD_DITHER=1: фаза узора — место кадра на экране);
+//   trunc, round, 555, 666 — JPEGDEC в RGB8888 (настоящие 8 бит), x1.5 — среднее в 8 битах, затем перевод:
+//           усечение в 565 / к ближайшему уровню 565 / 555 (G тоже 5 бит, в 6 — повтором) / 666 (COLMOD 0x66,
+//           3 байта на пиксель, панель берёт старшие 6 бит).
+// Байты пикселей уходят на шину как есть (bus().writeBytes), без перевода цветов LovyanGFX. GRAM панели хранит
+// 18 бит при любом COLMOD: 565 и 666 уживаются на одном экране (jcmp: сверху способ A, снизу B).
+// jdump — значения строки после декода: 8 бит (RGB8888) и уровни jd / jdd — разница в JPEG или в переводе.
+
+#include <JPEGDEC.h>
+#if __has_include("frame_jpg.h")
+#include "frame_jpg.h"
+#define HAVE_FRAME 1
+#else
+#define HAVE_FRAME 0
+#endif
+
+enum JMode : uint8_t { J_JD, J_JDD, J_TRUNC, J_ROUND, J_555, J_666, J_COUNT };
+static const char *const J_NAMES[J_COUNT] = {"jd", "jdd", "trunc", "round", "555", "666"};
+static const char *const J_DESC[J_COUNT] = {
+    "как espdisp: JPEGDEC -> 565 усечением",  "как espdisp с дизером JPEGDEC",
+    "8 бит -> 565 усечением",                 "8 бит -> 565 к ближайшему уровню",
+    "8 бит -> 555 (G 5 бит)",                 "8 бит -> 666 (COLMOD 0x66, 3 Б/px)"};
+
+static int jMode(const String &s) {
+  for (int i = 0; i < J_COUNT; i++)
+    if (s == J_NAMES[i]) return i;
+  return -1;
+}
+
+#if HAVE_FRAME
+static JPEGDEC *s_jpeg = nullptr;
+static uint8_t *s_jbuf = nullptr;  // блок после растяжения (888) и перевода на месте (565 / 666)
+static constexpr size_t JBUF_BYTES = 24 * MAX_W * 3;
+
+struct JCtx {
+  uint8_t mode, s;  // s: 0 — 1:1, 3 — x1.5 (Tft35Parlio::SCALE_3_2); у jd/jdd ещё 1, 2 — x2, x4
+  int ox, oy;       // место кадра на экране
+  int yFrom;        // строки кадра выше — пропустить (нижняя половина jcmp)
+  bool dump;
+  int dumpY, dumpX0, dumpN, pass;  // pass: 0 — RGB8888, 1 — jd, 2 — jdd
+};
+static JCtx s_j;
+static constexpr int JD_MAX = 48;
+static struct {
+  uint8_t r, g, b;
+  uint16_t jd, jdd;
+} s_dump[JD_MAX];
+
+static int jOut(int n) { return Tft35Parlio::outLen(n, s_j.s); }
+
+static void colmod(uint8_t v) { panelCmd(0x3A, &v, 1); }
+
+// Уровень bits бит, ближайший к v после расширения повтором битов (как панель расширяет 565 до 666 — проверить
+// eq). Усечение (v >> (8 - bits)) — не всегда ближайший: 240 -> 30 -> 247, а 29 -> 239 ближе
+static int nearestLvl(int v, int bits) {
+  const int l = v >> (8 - bits), mx = (1 << bits) - 1;
+  int best = l, bd = 1 << 10;
+  for (int k = l > 0 ? l - 1 : 0; k <= (l < mx ? l + 1 : mx); k++) {
+    const int e = bits == 5 ? (k << 3) | (k >> 2) : (k << 2) | (k >> 4), dd = abs(e - v);
+    if (dd < bd) bd = dd, best = k;
+  }
+  return best;
+}
+
+static inline uint16_t conv565(uint8_t mode, uint8_t r, uint8_t g, uint8_t b) {
+  if (mode == J_ROUND) return (uint16_t)(nearestLvl(r, 5) << 11 | nearestLvl(g, 6) << 5 | nearestLvl(b, 5));
+  if (mode == J_555) {
+    const int g5 = g >> 3;
+    return (uint16_t)((r >> 3) << 11 | ((g5 << 1) | (g5 >> 4)) << 5 | (b >> 3));
+  }
+  return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));  // J_TRUNC
+}
+
+// Строка RGB8888 (байты R G B A) -> RGB888, при x1.5 пара a b -> a (a+b)/2 b
+static void jExpandRow(uint8_t *d, const uint8_t *s, int w) {
+  if (s_j.s != Tft35Parlio::SCALE_3_2) {
+    for (int c = 0; c < w; c++, s += 4, d += 3) d[0] = s[0], d[1] = s[1], d[2] = s[2];
+    return;
+  }
+  int c = 0;
+  for (; c + 1 < w; c += 2, s += 8, d += 9)
+    for (int i = 0; i < 3; i++) {
+      d[i] = s[i];
+      d[3 + i] = (uint8_t)((s[i] + s[4 + i] + 1) >> 1);
+      d[6 + i] = s[4 + i];
+    }
+  if (c < w)
+    for (int i = 0; i < 3; i++) d[i] = d[3 + i] = s[i];
+}
+
+static void jDumpBlock(const JPEGDRAW *d, int w, int h) {
+  if (s_j.dumpY < d->y || s_j.dumpY >= d->y + h) return;
+  for (int x = max(d->x, s_j.dumpX0); x < min(d->x + w, s_j.dumpX0 + s_j.dumpN); x++) {
+    const int i = (s_j.dumpY - d->y) * d->iWidth + (x - d->x), k = x - s_j.dumpX0;
+    if (s_j.pass == 0) {
+      const uint8_t *p = (const uint8_t *)d->pPixels + i * 4;
+      s_dump[k].r = p[0], s_dump[k].g = p[1], s_dump[k].b = p[2];
+    } else {
+      const uint16_t c = __builtin_bswap16(d->pPixels[i]);
+      (s_j.pass == 1 ? s_dump[k].jd : s_dump[k].jdd) = c;
+    }
+  }
+}
+
+static int jDraw(JPEGDRAW *d) {
+  const int w = d->iWidthUsed, h = min(d->iHeight, FRAME_H - d->y);
+  if (h <= 0) return 1;
+  if (s_j.dump) {
+    jDumpBlock(d, w, h);
+    return 1;
+  }
+  if (d->y < s_j.yFrom) return 1;
+  if (s_j.mode <= J_JDD) return Tft35Parlio::put(d->x, d->y - s_j.yFrom, w, h, d->iWidth, d->pPixels) ? 1 : 0;
+  const int ow = jOut(w), oh = jOut(h), op = ow * 3, n = ow * oh;
+  if ((size_t)n * 3 > JBUF_BYTES) return 0;
+  const uint8_t *src = (const uint8_t *)d->pPixels;
+  const int sp = d->iWidth * 4;
+  uint8_t *o = s_jbuf;
+  if (s_j.s != Tft35Parlio::SCALE_3_2) {
+    for (int r = 0; r < h; r++) jExpandRow(o + r * op, src + r * sp, w);
+  } else {
+    for (int r = 0; r < h; r += 2) {  // пара строк -> 3, средняя — среднее соседних
+      uint8_t *a = o + (r >> 1) * 3 * op;
+      jExpandRow(a, src + r * sp, w);
+      if (r + 1 >= h) {
+        memcpy(a + op, a, op);
+        continue;
+      }
+      uint8_t *b = a + 2 * op;
+      jExpandRow(b, src + (r + 1) * sp, w);
+      for (int i = 0; i < op; i++) a[op + i] = (uint8_t)((a[i] + b[i] + 1) >> 1);
+    }
+  }
+  int bytes = n * 3;
+  if (s_j.mode != J_666) {  // на месте: 2 Б пикселя i пишутся не дальше 3 Б, которые уже прочитаны
+    for (int i = 0; i < n; i++) {
+      const uint16_t c = conv565(s_j.mode, o[3 * i], o[3 * i + 1], o[3 * i + 2]);
+      o[2 * i] = (uint8_t)(c >> 8);
+      o[2 * i + 1] = (uint8_t)c;
+    }
+    bytes = n * 2;
+  }
+  tft->setAddrWindow(s_j.ox + jOut(d->x), s_j.oy + jOut(d->y), ow, oh);
+  tft->bus().writeBytes(o, bytes, true, false);
+  return 1;
+}
+
+static bool jReady() {
+  if (!s_jpeg) s_jpeg = new JPEGDEC();
+  if (!s_jbuf) s_jbuf = (uint8_t *)heap_caps_malloc(JBUF_BYTES, MALLOC_CAP_DMA);
+  if (!s_jpeg || !s_jbuf) Serial.println("[j] нет памяти под декодер");
+  return s_jpeg && s_jbuf;
+}
+
+// Декод кадра способом mode с растяжением s; yFrom — первая строка кадра (кратно MCU), выше — не трогать.
+// dump — не рисовать, собрать строку в s_dump
+static bool jRun(uint8_t mode, uint8_t s, int yFrom, bool dump = false) {
+  if (!jReady()) return false;
+  if (mode > J_JDD && s != 0 && s != Tft35Parlio::SCALE_3_2) {
+    Serial.println("[j] 8-битные способы — только 1:1 и x1.5");
+    return false;
+  }
+  const bool native = mode <= J_JDD;
+  const uint8_t pass = s_j.pass;
+  s_j = {mode, s, FRAME_X, FRAME_Y, yFrom, dump, s_j.dumpY, s_j.dumpX0, s_j.dumpN, pass};
+  if (!s_jpeg->openRAM((uint8_t *)FRAME_JPG, (int)FRAME_JPG_LEN, jDraw)) {
+    Serial.printf("[j] openRAM: ошибка %d\n", s_jpeg->getLastError());
+    return false;
+  }
+  s_jpeg->setPixelType(native ? RGB565_BIG_ENDIAN : RGB8888);
+  if (mode == J_JDD) s_jpeg->setDither(1, FRAME_X, FRAME_Y);  // после openRAM: он обнуляет состояние
+  if (mode == J_666 && !dump) colmod(0x66);
+  const int64_t t0 = esp_timer_get_time();
+  bool ok = true;
+  if (!dump) tft->startWrite();
+  if (native && !dump)
+    ok = Tft35Parlio::beginFrame(*tft, s_j.ox, s_j.oy + jOut(yFrom), FRAME_W, FRAME_H - yFrom, s);
+  ok = ok && s_jpeg->decode(0, 0, JPEG_USES_DMA) == 1;
+  if (native && !dump) Tft35Parlio::finish();
+  if (!dump) tft->endWrite();
+  s_jpeg->close();
+  if (mode == J_666 && !dump) colmod(0x55);
+  if (!ok) Serial.printf("[j] %s: декод или вывод не удался (ошибка JPEGDEC %d)\n", J_NAMES[mode], s_jpeg->getLastError());
+  else if (!dump)
+    Serial.printf("[j] %s (%s), %s, строки кадра %d..%d: %.1f мс\n", J_NAMES[mode], J_DESC[mode],
+                  s == Tft35Parlio::SCALE_3_2 ? "x1.5" : s ? "x2^s" : "1:1", yFrom, FRAME_H - 1,
+                  (esp_timer_get_time() - t0) / 1e3);
+  return ok;
+}
+
+// Растяжение из аргумента: "1" — 1:1, "1.5" — x1.5, пусто — как у кадра со страницы (FRAME_FLAGS)
+static uint8_t jScale(const String &a) {
+  if (a == "1") return 0;
+  if (a == "1.5") return Tft35Parlio::SCALE_3_2;
+  return (uint8_t)(FRAME_FLAGS & 3);
+}
+
+static void jInfo() {
+  Serial.printf("[jinfo] %s: %dx%d в (%d, %d), flags %d (%s), выборка %s, %u Б\n", FRAME_NAME, FRAME_W, FRAME_H,
+                FRAME_X, FRAME_Y, FRAME_FLAGS, (FRAME_FLAGS & 3) == 3 ? "x1.5" : (FRAME_FLAGS & 3) ? "x2^s" : "1:1",
+                FRAME_SAMPLING, (unsigned)FRAME_JPG_LEN);
+  Serial.print("[jinfo] способы:");
+  for (int i = 0; i < J_COUNT; i++) Serial.printf(" %s — %s;", J_NAMES[i], J_DESC[i]);
+  Serial.println();
+}
+
+// jdump y x0 [n]: строка y кадра (координаты кадра, не экрана), пиксели x0..x0+n-1
+static void jDump(const String &arg) {
+  int y = -1, x0 = 0, n = 32;
+  sscanf(arg.c_str(), "%d %d %d", &y, &x0, &n);
+  n = constrain(n, 1, JD_MAX);
+  if (y < 0 || y >= FRAME_H || x0 < 0 || x0 >= FRAME_W) {
+    Serial.printf("[jdump] нужно: jdump y x0 [n<=%d] — координаты кадра %dx%d\n", JD_MAX, FRAME_W, FRAME_H);
+    return;
+  }
+  n = min(n, FRAME_W - x0);
+  s_j.dumpY = y, s_j.dumpX0 = x0, s_j.dumpN = n;
+  const uint8_t modes[3] = {J_TRUNC, J_JD, J_JDD};  // J_TRUNC — любой 8-битный: декод в RGB8888
+  for (int p = 0; p < 3; p++) {
+    s_j.pass = p;
+    if (!jRun(modes[p], 0, 0, true)) return;
+  }
+  const bool s15 = (FRAME_FLAGS & 3) == 3;
+  Serial.printf("[jdump] строка %d кадра (на экране %d при %s); уровни: R и B из 31, G из 63, в скобках — "
+                "обратно в 8 бит; * — jd не равен усечению 8 бит\n",
+                y, FRAME_Y + (s15 ? y * 3 / 2 : y), s15 ? "x1.5" : "1:1");
+  Serial.println("[jdump]    x  экр |   R   G   B |  jd r  g  b         | jdd r  g  b");
+  for (int k = 0; k < n; k++) {
+    const auto &e = s_dump[k];
+    const int x = x0 + k, r5 = e.jd >> 11, g6 = (e.jd >> 5) & 63, b5 = e.jd & 31;
+    const bool diff = e.jd != (uint16_t)((e.r >> 3) << 11 | (e.g >> 2) << 5 | (e.b >> 3));
+    Serial.printf("[jdump] %4d %4d | %3d %3d %3d | %2d %2d %2d (%3d %3d %3d)%c | %2d %2d %2d\n", x,
+                  FRAME_X + (s15 ? x * 3 / 2 : x), e.r, e.g, e.b, r5, g6, b5, (r5 << 3) | (r5 >> 2),
+                  (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2), diff ? '*' : ' ', e.jdd >> 11, (e.jdd >> 5) & 63,
+                  e.jdd & 31);
+  }
+}
+#endif  // HAVE_FRAME
+
+// fill6 RRGGBB — заливка в режиме 18 бит (COLMOD 0x66): 3 байта на пиксель, панель берёт старшие 6 бит
+static void cmdFill6(const String &arg) {
+  uint8_t r, g, b;
+  uint16_t c;
+  String a = arg;
+  a.trim();
+  if (a.length() != 6 || !parseColor(a, r, g, b, c)) {
+    Serial.println("[fill6] нужен цвет RRGGBB");
+    return;
+  }
+  uint8_t v = 0x66;
+  panelCmd(0x3A, &v, 1);
+  tft->startWrite();
+  tft->setAddrWindow(0, 0, W(), H());
+  tft->bus().writeDataRepeat((uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16, 24, (uint32_t)W() * H());
+  tft->endWrite();
+  v = 0x55;
+  panelCmd(0x3A, &v, 1);
+  Serial.printf("[fill6] #%02X%02X%02X -> 666: R %d/63, G %d/63, B %d/63 (в 565 усечением было бы R %d/31 G %d/63 "
+                "B %d/31)\n", r, g, b, r >> 2, g >> 2, b >> 2, r >> 3, g >> 2, b >> 3);
+}
+
+// Команды раздела; false — не своя
+static bool handleFrame(const String &cmd, const String &arg) {
+  if (cmd == "fill6") {
+    cmdFill6(arg);
+    return true;
+  }
+  if (cmd != "jinfo" && cmd != "jshow" && cmd != "jcmp" && cmd != "jdump") return false;
+#if HAVE_FRAME
+  String a1 = arg, a2 = "", a3 = "";
+  int sp = a1.indexOf(' ');
+  if (sp >= 0) a2 = a1.substring(sp + 1), a1 = a1.substring(0, sp), a2.trim();
+  sp = a2.indexOf(' ');
+  if (sp >= 0) a3 = a2.substring(sp + 1), a2 = a2.substring(0, sp), a3.trim();
+  if (cmd == "jinfo") jInfo();
+  else if (cmd == "jdump") jDump(arg);
+  else if (cmd == "jshow") {  // jshow <способ> [1|1.5]
+    const int m = jMode(a1);
+    if (m < 0) {
+      Serial.println("[jshow] способ: jd | jdd | trunc | round | 555 | 666; затем 1 или 1.5 (по умолчанию как у кадра)");
+      return true;
+    }
+    tft->fillScreen(C_BLACK);
+    jRun((uint8_t)m, jScale(a2), 0);
+  } else {  // jcmp <A> <B> [1|1.5]: A — весь кадр, B — нижняя половина
+    const int ma = jMode(a1), mb = jMode(a2);
+    if (ma < 0 || mb < 0) {
+      Serial.println("[jcmp] нужно: jcmp <A> <B> [1|1.5], способы: jd | jdd | trunc | round | 555 | 666");
+      return true;
+    }
+    const uint8_t s = jScale(a3);
+    tft->fillScreen(C_BLACK);
+    if (jRun((uint8_t)ma, s, 0)) jRun((uint8_t)mb, s, (FRAME_H / 2) & ~15);  // граница — по строке MCU
+    Serial.printf("[jcmp] сверху %s, снизу %s\n", J_NAMES[ma], J_NAMES[mb]);
+  }
+#else
+  Serial.println("[j] кадра нет: python host/tools/c6_frame_h.py кадр.jpg, затем пересобрать tft35c6test");
+#endif
+  return true;
+}
+
 // ---------- Команды ----------
 
 // Сила выхода линий шины (данные, WR, RS, CS): слабее — мягче фронты и меньше звона на проводах
@@ -708,9 +1221,14 @@ static void handle(String line) {
                   (unsigned)(arg.toInt() + 1) * 25);
   }
   else if (cmd == "reboot") ESP.restart();
-  else
+  else if (handleFrame(cmd, arg)) {
+  } else if (handleFlat(cmd, arg)) {
+  } else
     Serial.println("cmd: info | bars | frame | detail | rot N | inv 0|1 | rgb 0|1 | clk MHz | bench | drv 0..3 | "
-                   "anim N | tour | sniff | sniffg | bbh N | pdetail 0..2|1.5 | ptext 0..2|1.5 | pbench | psniff | reboot");
+                   "anim N | tour | sniff | sniffg | bbh N | pdetail 0..2|1.5 | ptext 0..2|1.5 | pbench | psniff | reboot"
+                   " | fill RRGGBB|HHHH | cmp RRGGBB | ramp | invctl 0..2 | vcom HH | gamma lgfx|pos|neg | frm HH"
+                   " | factory | reset | regs | jinfo | jshow M [1|1.5] | jcmp A B [1|1.5] | jdump y x0 [n]"
+                   " | fill6 RRGGBB");
 }
 
 void setup() {

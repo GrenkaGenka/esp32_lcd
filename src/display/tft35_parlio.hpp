@@ -83,6 +83,17 @@ static inline void avgRows(uint16_t *d, const uint16_t *a, const uint16_t *b, in
   for (; i < n; i++) d[i] = avg565(a[i], b[i]);
 }
 
+// 555: младший бит G (бит 13 слова big-endian) — копия старшего (бит 2), как панель расширяет R и B до 6 бит.
+// По два пикселя за слово, если выровнено. Используется при ESPD_555
+static inline void to555(uint16_t *p, size_t n) {
+  size_t i = 0;
+  if (!((uintptr_t)p & 3)) {
+    uint32_t *w = (uint32_t *)p;
+    for (; i + 1 < n; i += 2, w++) *w = (*w & ~0x20002000u) | ((*w << 11) & 0x20002000u);
+  }
+  for (; i < n; i++) p[i] = (uint16_t)((p[i] & ~0x2000u) | ((p[i] << 11) & 0x2000u));
+}
+
 // Замер: cpuUs — работа в put/finish без ожиданий шины, waitUs — ожидание буфера или конца передачи
 struct Stats {
   uint32_t cpuUs, waitUs, strips, sends;
@@ -127,6 +138,9 @@ static inline uint16_t *rowPtr(int r) {
 static inline void sendStrip() {
   for (int r = 0, b = s_b0; r < s_rows; r += BAND_ROWS, b ^= 1) {
     const int rows = s_rows - r < BAND_ROWS ? s_rows - r : BAND_ROWS;
+#if defined(ESPD_555) && ESPD_555
+    to555(s_band[b], (size_t)rows * s_lw);  // после растяжения: средние x1.5 тоже на сетке 555
+#endif
     waitSeq(s_bus->issued());
     s_bus->writeBytes((const uint8_t *)s_band[b], (uint32_t)rows * s_lw * 2, true, true);
     s_seq[b] = s_bus->issued();

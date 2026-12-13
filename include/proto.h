@@ -190,6 +190,9 @@ static constexpr uint8_t ESPD_FRAME_SCALE_MAX = 2;  // ×4
 // объявила ESPD_CAPS_SCALE_3_2 в CAPS.enc_mask (бит 7 — не кодировка; прошивка 0.7+, ESP32-C6 + шилд 3.5")
 static constexpr uint8_t ESPD_FRAME_SCALE_3_2 = 3;
 static constexpr uint8_t ESPD_CAPS_SCALE_3_2 = 0x80;
+// Плата выводит 555: у зелёного 5 бит, как у R и B (младший бит G — копия старшего, серый без оттенка). ПК шлёт
+// RAW565 и точные цвета на сетке 555 без дизера (бит 6 CAPS.enc_mask — не кодировка; сборка ESPD_555=1)
+static constexpr uint8_t ESPD_CAPS_555 = 0x40;
 // UDP: порт устройства и размер фрагмента (24 + 1400 + 4 = 1428 Б — без IP-фрагментации при MTU 1500)
 static constexpr uint16_t ESPD_UDP_PORT = 5005;
 static constexpr uint16_t ESPD_UDP_FRAG = 1400;

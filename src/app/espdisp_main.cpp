@@ -162,6 +162,17 @@ static_assert(BUF_PAYLOAD_SMALL >= ESPD_UDP_FRAG && BUF_PAYLOAD_SMALL <= ESPD_MA
 // Замер этапов (при OUT_PIPELINE; на ESPD_BOARD_C6_TFT35 — 1 и 2), время в ACK: 0 — медленный этап (как обычно); 1 — чистый декод, полосы
 // не выводятся (экран не меняется); 2 — чистое время вывода полос (CPU out_task, без ожиданий);
 // 3 / 4 — кадр из двух JPEG: декод верха (ядро 1) / низа (ядро 0), с выводом
+// 1 — дизер при декоде JPEG в RGB565 (нужен патченный JPEGDEC с setDither: lib_patched/, env:espdisp_c6_tft35);
+// 0 — стоковое усечение младших битов
+#ifndef ESPD_DITHER
+#define ESPD_DITHER 0
+#endif
+// 1 — вывод 555: у каждого пикселя младший бит G — копия старшего, как панель расширяет R и B до 6 бит. Зелёный
+// 5 бит, серый без оттенка, ступени всех каналов в одних местах. CAPS объявляет ESPD_CAPS_555 (страница шлёт
+// данные на сетке 555 без дизера). Только ESP32-C6 + 3.5" (Tft35Parlio)
+#ifndef ESPD_555
+#define ESPD_555 0
+#endif
 #ifndef ESPD_BENCH
 #define ESPD_BENCH 0
 #endif
@@ -278,7 +289,7 @@ static void sendCaps(const Route &r) {
   // RAW565 — только если полный кадр помещается в буфер (площадь от поворота не зависит)
   bool rawOk = bufPayload() >= (uint32_t)s_W * s_H * 2;
   c.enc_mask = (rawOk ? 1 << ESPD_ENC_RAW565 : 0) | (1 << ESPD_ENC_JPEG) | (DUAL_DECODE ? 1 << ESPD_ENC_JPEG_SPLIT : 0) |
-               (HAVE_SCALE_3_2 ? ESPD_CAPS_SCALE_3_2 : 0);
+               (HAVE_SCALE_3_2 ? ESPD_CAPS_SCALE_3_2 : 0) | (ESPD_555 ? ESPD_CAPS_555 : 0);
   c.rx_buffers = NUM_BUFS;
   c.udp_pace = ESPD_UDP_PACE;
   c.max_payload = bufPayload();  // больше буфер не примет: ПК снижает качество JPEG
@@ -1139,6 +1150,11 @@ static uint32_t s_outCpuUs;  // ESPD_BENCH 2: CPU вывода полос пос
 #endif
 
 static bool decodeOpened(Dec &d, int x, int y, uint8_t s) {
+#if ESPD_DITHER
+  // Дизер при переводе в RGB565 (патченный JPEGDEC из lib_patched/); после openRAM — он обнуляет состояние.
+  // Фаза узора — место кадра на экране, как у rgb565() страницы и на C3
+  d.jpeg.setDither(1, x, y);
+#endif
   d.x = x;
   d.y = y;
   d.scale = s;
@@ -1207,6 +1223,9 @@ static bool renderFrame(const EspdHdr *h, const uint8_t *payload) {
   if (h->enc == ESPD_ENC_RAW565) {
     // ×1.5 — только JPEG (растяжение в полосах tft35_parlio)
     if (h->len != (uint32_t)h->w * h->h * 2 || s == ESPD_FRAME_SCALE_3_2) return false;
+#if ESPD_555 && defined(ESPD_BOARD_C6_TFT35)
+    Tft35Parlio::to555((uint16_t *)payload, (size_t)h->w * h->h);  // буфер приёма: после вывода не нужен
+#endif
 #if OUT_PIPELINE
     outFence();
 #endif
